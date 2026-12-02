@@ -78,10 +78,28 @@ def test_summarize_splits_long_transcript_and_merges(monkeypatch):
         return f"summary-{len(calls)}"
 
     monkeypatch.setattr(transcriber, "_summary_once", fake_summary)
-    text = "This is one sentence. " * 1000
+    text = "This is one sentence. " * 1200
 
     result = transcriber.summarize(text)
 
     assert len(calls) >= 2
     assert all(len(call) <= stt.MAX_SUMMARY_CHARS for call in calls[:-1])
     assert result == f"summary-{len(calls)}"
+
+
+def test_summarize_under_limit_covers_whole_transcript_in_one_pass(monkeypatch):
+    transcriber = stt.OmniTranscriber(model_id="fake")
+    calls: list[str] = []
+
+    def fake_summary(text: str) -> str:
+        calls.append(text)
+        return "summary"
+
+    monkeypatch.setattr(transcriber, "_summary_once", fake_summary)
+    text = "This is one sentence. " * 1000
+
+    result = transcriber.summarize(text)
+
+    assert len(text) <= stt.MAX_SUMMARY_CHARS
+    assert len(calls) == 1
+    assert result == "summary"

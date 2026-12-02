@@ -35,10 +35,15 @@ SAMPLE_RATE = 16_000
 FRAME_SECONDS = 0.03
 PAUSE_SECONDS = 0.25
 MIN_CHUNK_SECONDS = 0.5
-MAX_SUMMARY_CHARS = 6000
+MAX_SUMMARY_CHARS = 24_000
+SUMMARY_MAX_NEW_TOKENS = 900
 SUMMARY_PROMPT = (
-    "Summarize the conversation in three sentences. Do not explain your "
-    "reasoning. Output only the summary."
+    "Summarize the conversation for a technical knowledge base. Cover the whole "
+    "conversation, including the beginning, middle, and end. Preserve every major "
+    "topic, decisions, dimensions and numbers, named parts, rejected alternatives, "
+    "and unresolved questions. Use three sentences for a short conversation and "
+    "six to ten concise bullet points for a long or multi-topic conversation. "
+    "Do not explain your reasoning or add facts."
 )
 
 
@@ -173,6 +178,10 @@ class OmniTranscriber:
         self._model = None
 
     # ---------- model ----------
+    def load(self) -> None:
+        """Load the model now; keep it resident until the process exits."""
+        self._load()
+
     def _load(self) -> None:
         if self._model is not None:
             return
@@ -219,6 +228,10 @@ class OmniTranscriber:
             tokenize=True,
             return_dict=True,
             return_tensors="pt",
+            # transformers picks torchcodec whenever it is importable, then
+            # fails if its FFmpeg shared libraries are absent. These are plain
+            # PCM WAVs, which librosa decodes without system FFmpeg.
+            processor_kwargs={"load_audio_backend": "librosa"},
         ).to(self._model.device)
         with torch.inference_mode():
             output = self._model.generate(
@@ -293,14 +306,14 @@ class OmniTranscriber:
 
     # ---------- summary ----------
     def summarize(self, text: str) -> str:
-        """Three-sentence prose summary, reusing the loaded model."""
+        """Comprehensive summary; whole transcript in one pass when it fits."""
         text = text.strip()
         if not text:
             return ""
         if len(text) <= MAX_SUMMARY_CHARS:
             return self._summary_once(text)
 
-        # Long transcript: summarize sentence-aligned chunks, then the summaries.
+        # Very long transcript: summarize sentence-aligned chunks, then merge.
         parts: list[str] = []
         buf = ""
         for sentence in re.split(r"(?<=[.!?])\s+", text):
@@ -311,7 +324,7 @@ class OmniTranscriber:
         if buf:
             parts.append(buf)
         partials = [part for part in (self._summary_once(p) for p in parts) if part]
-        return self._summary_once(" ".join(partials)) if partials else ""
+        return self._summary_once("\n\n".join(partials)) if partials else ""
 
     def _summary_once(self, text: str) -> str:
         return self._generate(
@@ -319,7 +332,7 @@ class OmniTranscriber:
                 {"role": "system", "content": SUMMARY_PROMPT},
                 {"role": "user", "content": text},
             ],
-            max_new_tokens=400,
+            max_new_tokens=SUMMARY_MAX_NEW_TOKENS,
         )
 
 

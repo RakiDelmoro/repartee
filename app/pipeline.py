@@ -226,6 +226,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
+        if args.command == "worker":
+            # Load before polling so the first recording does not wait for the
+            # 2.17 B checkpoint; the model stays in VRAM until stop.sh exits us.
+            transcriber.load()
         run_worker(
             args.knowledge_base,
             args.recordings,

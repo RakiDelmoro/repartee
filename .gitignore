@@ -30,3 +30,5 @@ __pycache__/
 .pytest_cache/
 speaker_a.flac
 *.mp4
+node_modules/
+web/dist/

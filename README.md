@@ -126,6 +126,9 @@ The active model is this workspace copy. If `setup.sh` copied from
 terminal, but not the container stopping. The supervisor restarts either child
 after 5 s.
 
+The worker loads the model at startup and keeps it in VRAM while it watches for
+recordings. `stop.sh` terminates the worker, which releases the GPU memory.
+
 Host systemd or Docker needs its own host-visible model copy; see below.
 If you are not in this container, use the systemd or Docker steps.
 
@@ -145,7 +148,9 @@ sudo mkdir -p /var/lib/repartee /etc/repartee
 sudo git clone https://github.com/RakiDelmoro/repartee.git /opt/repartee
 cd /opt/repartee
 
-# 3. Install the app.
+# 3. Build prerequisites and the app. Triton compiles its CUDA driver shim at
+#    generation time, so it needs a C compiler and Python.h in the runtime env.
+sudo apt-get install -y build-essential python3-dev libsndfile1
 python3 -m venv .venv
 .venv/bin/pip install -e '.[bigger]'
 
@@ -248,13 +253,72 @@ REPARTEE_STT_MODEL="$PWD/models/LFM3-Omni-2B" \
 Query the folder:
 
 ```bash
+# Build the disposable search index once, then after new conversations.
+.venv/bin/repartee index
+
+# Hybrid: keyword + semantic, with citations.
+.venv/bin/repartee search "where did we discuss anchoring prefab steel?"
+
+# Exact words/numbers only.
+.venv/bin/repartee search '"PHP 6,000"' --exact
+
 .venv/bin/repartee conversations
-.venv/bin/repartee search "bank"
 .venv/bin/repartee show 20261128-101500-rep01
 ```
 
+The index lives in `data/kb.sqlite` (gitignored). It is built from the Markdown
+files and can always be deleted and rebuilt. `index` uses
+`models/granite-embedding-english-r2` on CPU by default; pass `--lexical-only`
+to skip embeddings, or `--rebuild` to force a full rebuild. `search` falls back
+to lexical-only when the embedding model is unavailable. Use
+`--lexical-only` or `--exact` to skip the model at query time.
+
 `show` takes the id without `.wav`. Use `--knowledge-base PATH` for another
 folder. The model path above is the workspace copy made by `setup.sh`.
+
+## Web UI
+
+The web app is Bun + TypeScript. It talks to the Python search service over
+local HTTP; Python keeps the index and embedding model. Requires Bun 1.4+:
+
+```bash
+curl -fsSL https://bun.sh/install | bash
+```
+
+```bash
+# Starts the Python search API, receiver/worker, and the UI.
+bun run dev
+
+# UI + search API only (no receiver/worker; Granite still loads).
+bun run dev:web
+```
+
+Open <http://127.0.0.1:3000>. The graph shows conversation similarity; search
+results highlight matching nodes. Clicking a node or source opens the
+conversation.
+
+The chat panel returns one grounded answer, not a wall of cards. It uses the
+retrieved excerpt that best matches the question, cites the conversation time,
+and keeps the full source list behind a collapsed “sources” control. The graph
+highlights every conversation contributing to the answer. Exact mode restricts
+the answer to the requested words/numbers.
+
+API surface:
+
+```text
+POST /api/ask      {query, limit, exact} -> {answer, sources, sessions}
+POST /api/search   {query, limit, exact} -> [hits]
+GET  /api/graph
+GET  /api/conversation/<id>
+GET  /health
+```
+
+`bun run dev` starts the existing receiver/worker supervisor only if it is not
+already running, and stops it on exit. It reuses a search API already listening
+on port `8787`. It watches `knowledge-base/**/*.md` and runs an incremental
+`repartee index` after edits. If the serial device is absent, capture is skipped
+with a warning and the UI/search stay available. `bun run build` emits the
+browser bundle.
 
 ## Paths
 
@@ -264,7 +328,12 @@ folder. The model path above is the workspace copy made by `setup.sh`.
 | `data/recordings/<id>.wav.done` | complete; the worker claims only these |
 | `data/recordings/<id>.wav.error` | failed job; retry with `process --force` |
 | `knowledge-base/YYYY-MM-DD/<id>.md` | summary + transcript + metadata |
+| `data/kb.sqlite` | disposable hybrid search index |
 | `models/LFM3-Omni-2B` | local checkpoint used by the dev scripts |
+| `models/granite-embedding-english-r2` | embedding model for semantic search |
+| `web/` | Bun/TypeScript chat UI |
+| `server.ts` | Bun static server and Python API proxy |
+| `dev.ts` | `bun run dev` orchestrator |
 | `scripts/setup.sh` | install deps + copy/download the model |
 | `scripts/start.sh` / `stop.sh` / `status.sh` | dev quick start |
 | `scripts/supervise.sh` | dev supervisor for receiver + worker |
@@ -281,6 +350,7 @@ Audio stays in `data/recordings`; the Markdown entry references it.
 | no KB entries | `pgrep -af repartee`; both must run |
 | worker down | `.done` files wait; restarting the worker drains them |
 | `.error` file | `repartee process <wav> --force` |
+| worker: `Python.h: No such file` | install `build-essential python3-dev`, restart the worker |
 | no `.done` file | receiver not finalizing; check its log |
 | `systemctl` says not booted | you are in this container; use the quick start |
 | `docker: command not found` | run Docker on the host |
@@ -315,9 +385,15 @@ not loaded by the tests.
 | `REPARTEE_STT_LANGUAGE` | `English` | ASR language |
 | `REPARTEE_SUMMARY` | `1` | `0` stores transcripts without summaries |
 | `REPARTEE_WORKER_POLL` | `2` | seconds between polls |
+| `REPARTEE_INDEX` | `<data>/kb.sqlite` | hybrid search index file |
+| `REPARTEE_EMBEDDING_MODEL` | `<cwd>/models/granite-embedding-english-r2` | semantic encoder |
+| `REPARTEE_EMBEDDING_DEVICE` | `cpu` | encoder device |
+| `REPARTEE_API_HOST` | `127.0.0.1` | Python search API bind address |
+| `REPARTEE_API_PORT` | `8787` | Python search API port |
+| `REPARTEE_WEB_PORT` | `3000` | Bun web server port |
 
-Commands: `receiver`, `transcribe`, `process`, `worker`, `conversations`,
-`search`, `show`.
+Commands: `receiver`, `transcribe`, `process`, `worker`, `index`, `search`,
+`conversations`, `show`, `serve`.
 
 ## Protocol (receiver)
 

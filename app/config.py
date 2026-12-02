@@ -31,6 +31,19 @@ SUMMARY_ENABLED = os.environ.get("REPARTEE_SUMMARY", "1").lower() not in {
 }
 WORKER_POLL_SECONDS = float(os.environ.get("REPARTEE_WORKER_POLL", "2"))
 
+# Hybrid search index. Markdown remains the source of truth; this file is
+# disposable and ignored through data/.
+INDEX_PATH = Path(os.environ.get("REPARTEE_INDEX", DATA_DIR / "kb.sqlite"))
+EMBEDDING_MODEL = Path(
+    os.environ.get(
+        "REPARTEE_EMBEDDING_MODEL",
+        HOME / "models" / "granite-embedding-english-r2",
+    )
+)
+EMBEDDING_DEVICE = os.environ.get("REPARTEE_EMBEDDING_DEVICE", "cpu")
+API_HOST = os.environ.get("REPARTEE_API_HOST", "127.0.0.1")
+API_PORT = int(os.environ.get("REPARTEE_API_PORT", "8787"))
+
 
 def ensure_dirs() -> None:
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)

@@ -18,7 +18,12 @@ def main(argv: list[str] | None = None) -> int:
 
         return pipeline.main(argv)
 
-    if argv and argv[0] in {"search", "conversations", "show"}:
+    if argv and argv[0] == "serve":
+        from . import api
+
+        return api.main(argv[1:])
+
+    if argv and argv[0] in {"search", "conversations", "show", "index"}:
         from . import knowledge_base
 
         return knowledge_base.main(argv)

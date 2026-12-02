@@ -1,0 +1,10 @@
+{
+  "name": "repartee-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun run dev.ts",
+    "dev:web": "REPARTEE_DEV_CAPTURE=0 bun run dev.ts",
+    "build": "bun build web/src/main.ts --outdir web/dist --target browser"
+  }
+}

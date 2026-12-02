@@ -1,7 +1,8 @@
 """File-based knowledge base: one Markdown file per conversation.
 
-The folder is the store. There is no database and no index: listing, searching
-and showing all walk the Markdown files. Each file is written atomically and a
+The Markdown folder is the source of truth. Listing and showing walk it
+directly. The optional hybrid search index lives in ``data/kb.sqlite`` and is
+disposable; see ``app.search``. Each Markdown file is written atomically and a
 complete file is the idempotence marker, so the worker can retry a partial write
 without clobbering a finished conversation.
 
@@ -20,6 +21,7 @@ import argparse
 import json
 import logging
 import os
+import sys
 import re
 import tempfile
 from dataclasses import dataclass
@@ -250,12 +252,24 @@ def _parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    search = sub.add_parser("search", help="search summaries and transcripts")
+    search = sub.add_parser("search", help="hybrid search over summaries and transcripts")
     search.add_argument("query")
-    search.add_argument("--limit", type=int, default=20)
+    search.add_argument("--limit", type=int, default=10)
     search.add_argument(
         "--knowledge-base", type=Path, default=config.KNOWLEDGE_BASE_DIR
     )
+    search.add_argument("--index", type=Path, default=config.INDEX_PATH)
+    search.add_argument("--exact", action="store_true", help="keyword-only search")
+    search.add_argument("--lexical-only", action="store_true", help="skip semantic retrieval")
+
+    index = sub.add_parser("index", help="build the hybrid search index")
+    index.add_argument(
+        "--knowledge-base", type=Path, default=config.KNOWLEDGE_BASE_DIR
+    )
+    index.add_argument("--index", type=Path, default=config.INDEX_PATH)
+    index.add_argument("--model", type=Path, default=config.EMBEDDING_MODEL)
+    index.add_argument("--rebuild", action="store_true")
+    index.add_argument("--lexical-only", action="store_true")
 
     listing = sub.add_parser("conversations", help="recent conversations")
     listing.add_argument("--limit", type=int, default=20)
@@ -273,8 +287,39 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "index":
+        from .search import Embedder, Index
+
+        embedder = None
+        if not args.lexical_only:
+            try:
+                embedder = Embedder(args.model, device=config.EMBEDDING_DEVICE)
+            except Exception as exc:
+                print(f"embedding model unavailable: {exc}", file=sys.stderr)
+                return 1
+        stats = Index(args.index).build(
+            args.knowledge_base, embedder=embedder, rebuild=args.rebuild
+        )
+        print(json.dumps(stats, indent=2, ensure_ascii=False))
+        return 0
+
     if args.command == "search":
-        rows = search(args.knowledge_base, args.query, args.limit)
+        from .search import Index
+
+        index = Index(args.index)
+        if index.exists():
+            rows = index.search(
+                args.query,
+                limit=args.limit,
+                lexical_only=args.lexical_only,
+                exact=args.exact,
+            )
+        else:
+            print(
+                f"search index missing at {args.index}; run `repartee index`",
+                file=sys.stderr,
+            )
+            rows = search(args.knowledge_base, args.query, args.limit)
     elif args.command == "conversations":
         rows = recent(args.knowledge_base, args.limit)
     else:

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Repartee // Neural Memory</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark"></span>
+          <span>REPARTEE</span>
+          <span class="brand-sub">NEURAL MEMORY</span>
+        </div>
+        <div class="status" id="status">
+          <span class="dot"></span>
+          <span id="status-text">connecting…</span>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section class="graph-panel">
+          <canvas id="graph" aria-label="Conversation similarity graph"></canvas>
+          <div class="graph-hud">
+            <span id="graph-count">loading graph…</span>
+            <span class="hint">click a node to open a conversation</span>
+          </div>
+        </section>
+
+        <section class="chat-panel">
+          <div class="chat-head">
+            <div>
+              <div class="eyebrow">ASK YOUR ARCHIVE</div>
+              <h1>What did we decide?</h1>
+            </div>
+            <label class="toggle">
+              <input id="exact" type="checkbox" />
+              <span>exact words</span>
+            </label>
+          </div>
+
+          <div id="messages" class="messages">
+            <div class="intro">
+              <p>Search across every conversation.</p>
+              <p class="muted">
+                Try “where did we discuss anchoring?” or “PHP 6,000”.
+              </p>
+            </div>
+          </div>
+
+          <form id="query-form" class="composer">
+            <input
+              id="query"
+              type="text"
+              autocomplete="off"
+              placeholder="Ask about your conversations…"
+            />
+            <button type="submit">↵</button>
+          </form>
+        </section>
+      </main>
+    </div>
+
+    <aside id="drawer" class="drawer" aria-hidden="true">
+      <button id="drawer-close" class="drawer-close" aria-label="Close">×</button>
+      <div id="drawer-body"></div>
+    </aside>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
