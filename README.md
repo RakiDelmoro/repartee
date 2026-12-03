@@ -40,25 +40,11 @@ matters: binary, model at `0x400000`, partition table at `0x8000` last.
 
 ### Attach the USB device
 
-The receiver opens one serial device. Only one process may own the port.
-`bun run dev` skips the receiver when the device is absent; the UI and worker
-still start, but no new recordings appear.
+In the Docker Desktop development setup, the **receiver runs in Ubuntu WSL**,
+where the device lives. The container runs the worker, inference, and UI, and
+does **not** map the serial device.
 
-#### Native Linux
-
-Plug the board in and check:
-
-```bash
-ls -l /dev/ttyACM0 /dev/ttyUSB* 2>/dev/null
-```
-
-If opening the port fails with permission denied:
-
-```bash
-sudo usermod -aG dialout "$USER"
-```
-
-Log out and back in (or reboot) for the group change to apply.
+Only one process may own the port.
 
 #### Windows + WSL
 
@@ -83,13 +69,13 @@ Run PowerShell **as Administrator**.
    If your board uses a USB-to-serial bridge instead, match the chip:
    CP210x `10c4:ea60`, CH340 `1a86:7523`, or FTDI `0403:6014`.
 
-2. Bind once per port/device, then attach it to WSL:
+2. Bind once per port/device, then attach it to the `Ubuntu` WSL distro:
 
    ```powershell
    $BUSID = "6-2"                       # replace with the BUSID from usbipd list
 
    usbipd bind --busid $BUSID
-   usbipd attach --wsl --busid $BUSID
+   usbipd attach --wsl --distribution Ubuntu --busid $BUSID
    usbipd list
    ```
 
@@ -97,62 +83,60 @@ Run PowerShell **as Administrator**.
    Close `espflash monitor`, Arduino IDE, or anything holding the COM port if
    the device is busy.
 
-3. Check WSL:
+3. Verify Ubuntu sees it:
 
    ```powershell
-   wsl -d Ubuntu-24.04 -- bash -lc 'ls -l /dev/ttyACM0 /dev/ttyUSB* 2>/dev/null'
+   wsl -d Ubuntu -- bash -lc 'ls -l /dev/ttyACM0 /dev/ttyUSB* 2>/dev/null'
    ```
 
    Native ESP32-S3 USB CDC normally appears as `/dev/ttyACM0`. A bridge chip
    normally appears as `/dev/ttyUSB0`. Use whichever exists.
 
-4. Check the container:
+4. Run the receiver in Ubuntu:
 
    ```bash
-   ls -l /dev/ttyACM0
+   cd /mnt/c/Users/Rakii/repartee
+   bun run receiver
    ```
 
-   The devcontainer maps `/dev/ttyACM0` in `.devcontainer/devcontainer.json`.
-   If your board uses `/dev/ttyUSB0`, update that mapping and set
-   `REPARTEE_SERIAL=/dev/ttyUSB0`.
-
-   `usbipd attach` changes WSL only. The container’s `/dev` was fixed when the
-   container was created, so a newly attached device does not appear by itself.
-   Rebuild the container:
+   Expected:
 
    ```text
-   VS Code: Ctrl+Shift+P → Dev Containers: Rebuild Container
+   serial: /dev/ttyACM0 open
    ```
 
-   A simple container **restart is not enough**; `--device` is applied only at
-   creation. Rebuild only when `/dev/ttyACM0` is missing inside the container,
-   not after every replug.
-
-   | State inside the container | Action |
-   |---|---|
-   | `/dev/ttyACM0` exists and the receiver logs `serial: /dev/ttyACM0 open` | nothing; keep working |
-   | `/dev/ttyACM0` is missing | rebuild/recreate the container once |
-   | `/dev/ttyACM0` exists but opening it fails | rebuild/recreate; the node is stale |
-   | USB was attached before the container was created | no rebuild |
-
-   If you already reopened (restarted) the container and then attached the USB,
-   check inside it first:
-
-   ```bash
-   ls -l /dev/ttyACM0
-   bun run dev
-   ```
-
-   If the receiver logs `serial: /dev/ttyACM0 open`, you are done. Only rebuild
-   when the node is missing or cannot be opened.
+   It writes into `data/recordings/YYYY-MM-DD/`. The container worker sees those
+   files through the shared workspace.
 
 5. Re-attach after every board replug:
 
    ```powershell
-   usbipd attach --wsl --busid $BUSID
+   usbipd attach --wsl --distribution Ubuntu --busid $BUSID
    ```
 
    You do not need to run `bind` again.
+
+#### Native Linux
+
+Plug the board in and check:
+
+```bash
+ls -l /dev/ttyACM0 /dev/ttyUSB* 2>/dev/null
+```
+
+If opening the port fails with permission denied:
+
+```bash
+sudo usermod -aG dialout "$USER"
+```
+
+Log out and back in (or reboot) for the group change to apply.
+
+Then run the receiver:
+
+```bash
+bun run receiver
+```
 
 #### Windows without WSL
 
@@ -160,7 +144,7 @@ If you run Bun directly on Windows, use the COM port instead:
 
 ```powershell
 $env:REPARTEE_SERIAL = "COM3"
-bun run dev
+bun run receiver
 ```
 
 Use the port shown in Device Manager. Close any serial monitor that already
@@ -168,25 +152,27 @@ owns it.
 
 #### Docker Desktop
 
-Docker Desktop’s VM cannot see a device attached to WSL. Use Docker Engine
-inside WSL, or run the receiver on the WSL host. Do not expect the Linux
-container to gain `/dev/ttyACM0` from `usbipd attach` alone.
+Docker Desktop’s VM cannot see a device attached to WSL. That is why the
+receiver runs on the WSL host, not in the container. The container uses only the
+GPU and the shared workspace.
 
 #### Confirm it works
+
+In Ubuntu:
 
 ```bash
 lsusb
 ls -l /dev/ttyACM0
 ```
 
-With `bun run dev`, the receiver log should include:
+With `bun run receiver`, the log should include:
 
 ```text
-[receiver] ... serial: /dev/ttyACM0 open
+serial: /dev/ttyACM0 open
 ```
 
-If it says the device is not present, fix the attach step before debugging
-audio, firmware, or the worker.
+If it says the device is absent, fix the attach step before debugging audio,
+firmware, or the worker.
 
 ## Models
 
@@ -218,30 +204,109 @@ For runs outside the devcontainer, install `llama-server` and set
 
 ## Development
 
-On a new machine, the first step is **Dev Containers: Rebuild Container**. The
-image installs the llama.cpp runtime; the devcontainer hook downloads the GGUF
-files into `models/`. Later starts only verify them. Then:
+### Windows + Docker Desktop: receiver on WSL, app in the container
+
+This is the supported setup when Docker Desktop cannot pass the USB device into
+its VM. The receiver runs in Ubuntu; the worker, llama-server, and UI run in the
+container. They share `data/recordings/`.
+
+#### One-time setup
+
+1. Install `usbipd` in PowerShell as Administrator:
+
+   ```powershell
+   winget install usbipd
+   ```
+
+2. Install Bun in Ubuntu WSL:
+
+   ```bash
+   curl -fsSL https://bun.sh/install | bash
+   source ~/.bashrc
+   bun --version
+   ```
+
+3. Open the repo in VS Code and choose:
+
+   ```text
+   Dev Containers: Reopen in Container
+   ```
+
+   The first build installs the runtime. The model setup hook downloads GGUFs
+   into `models/` if they are missing.
+
+4. Install the JavaScript dependencies in the WSL host copy once:
+
+   ```bash
+   cd /mnt/c/Users/Rakii/repartee
+   bun install
+   ```
+
+#### Start development
+
+1. Attach the board to Ubuntu:
+
+   ```powershell
+   usbipd list
+   usbipd attach --wsl --distribution Ubuntu --busid <BUSID>
+   ```
+
+2. In the VS Code container terminal:
+
+   ```bash
+   bun run dev:web
+   ```
+
+   This starts llama-server, the worker, and the web UI. It intentionally skips
+   the container receiver.
+
+3. In an Ubuntu WSL terminal:
+
+   ```bash
+   cd /mnt/c/Users/Rakii/repartee
+   bun run receiver
+   ```
+
+   Expected:
+
+   ```text
+   serial: /dev/ttyACM0 open
+   ```
+
+4. Open <http://127.0.0.1:3000>.
+
+New recordings appear under:
+
+```text
+data/recordings/YYYY-MM-DD/<id>.wav
+data/recordings/YYYY-MM-DD/<id>.wav.done
+```
+
+The container worker picks up `.done` files and writes the knowledge-base entry.
+
+#### Daily flow
+
+```text
+1. usbipd attach --wsl --distribution Ubuntu --busid <BUSID>
+2. Reopen the devcontainer
+3. Container: bun run dev:web
+4. WSL:       cd /mnt/c/Users/Rakii/repartee && bun run receiver
+5. Open http://127.0.0.1:3000
+```
+
+When you replug the board, only step 1 and the host receiver need attention.
+
+### Native Linux or Docker Engine in WSL
+
+If the receiver and the app run in the same environment, use the single-command
+flow:
 
 ```bash
 bun run dev
 ```
 
-`bun run dev` is the only development entry point. It starts:
-
-1. `llama-server` for Omni, waits for `/health`.
-2. `llama-server --embeddings` for Granite.
-3. The receiver, worker, and web/API process.
-
-It streams prefixed logs, restarts crashed children, and stops the whole group
-on Ctrl-C. There are no shell supervisor scripts.
-
-- `bun run dev:web` skips the receiver and runs the worker + UI.
-- `REPARTEE_DEV_CAPTURE=0` does the same explicitly.
-- Open <http://127.0.0.1:3000>.
-
-Without a GPU, omit the Omni service or point `REPARTEE_INFERENCE_URL` at
-another llama-server. The worker leaves `.done` files queued when inference is
-unreachable; it does not mark them as failed.
+It starts llama-server, receiver, worker, and UI. This requires the environment
+to see `/dev/ttyACM0` itself.
 
 ## Production
 
