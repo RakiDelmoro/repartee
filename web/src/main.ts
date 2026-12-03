@@ -30,6 +30,8 @@ type NeuralNode = {
   kind: "session" | "cluster";
   label: string;
   cluster: number;
+  clusterLabel: string;
+  segments: number;
   radius: number;
   summary: string;
   x: number;
@@ -73,6 +75,11 @@ const exactToggle = $<HTMLInputElement>("#exact");
 const status = $<HTMLDivElement>("#status");
 const statusText = $<HTMLSpanElement>("#status-text");
 const graphCount = $<HTMLSpanElement>("#graph-count");
+const startDateInput = $<HTMLInputElement>("#start-date");
+const endDateInput = $<HTMLInputElement>("#end-date");
+const applyRange = $<HTMLButtonElement>("#apply-range");
+const clearRange = $<HTMLButtonElement>("#clear-range");
+const clearFocus = $<HTMLButtonElement>("#clear-focus");
 const legend = $<HTMLDivElement>("#neural-legend");
 const tip = $<HTMLDivElement>("#neural-tip");
 const drawer = $<HTMLElement>("#drawer");
@@ -82,7 +89,13 @@ let neuralData: NeuralData = { nodes: [], links: [], clusters: [] };
 let neuralNodes: NeuralNode[] = [];
 let neuralLinks: GraphLink[] = [];
 let hitSessions = new Set<string>();
+let manualHits: Set<string> | null = null;
+let activeRange: { start: string | null; end: string | null } = {
+  start: null,
+  end: null,
+};
 let hoveredNeural: NeuralNode | null = null;
+let clickTimer: ReturnType<typeof setTimeout> | null = null;
 let width = 0;
 let height = 0;
 let dpr = 1;
@@ -114,6 +127,8 @@ function buildNeural() {
       kind: "session",
       label: node.label,
       cluster: node.cluster,
+      clusterLabel: neuralData.clusters.find((item) => item.id === node.cluster)?.label ?? "topic",
+      segments: node.segments,
       radius: 10 + Math.sqrt(Math.max(1, node.segments)) * 1.7,
       summary: node.summary,
       x: 0.5 + Math.cos(angle) * 0.22,
@@ -129,8 +144,11 @@ function buildNeural() {
       kind: "cluster",
       label: cluster.label,
       cluster: cluster.id,
+      clusterLabel: cluster.label,
+      segments: cluster.count,
       radius: 8 + Math.sqrt(cluster.count) * 1.2,
-      summary: `${cluster.count} transcript segments`,
+      summary: `${cluster.count} transcript segments across the archive`,
+
       x: 0.5 + Math.cos(angle) * 0.09,
       y: 0.5 + Math.sin(angle) * 0.09,
       vx: 0,
@@ -243,17 +261,18 @@ function draw() {
   stepNeural();
   ctx.clearRect(0, 0, width, height);
   drawGrid();
-  const active = hitSessions.size > 0;
+  const activeHits = manualHits ?? hitSessions;
+  const active = activeHits.size > 0;
   const pulse = 0.5 + Math.sin(performance.now() / 500) * 0.25;
   const byId = new Map(neuralNodes.map((node) => [node.id, node]));
   const activeClusters = new Set(
     neuralData.nodes
-      .filter((session) => hitSessions.has(session.id))
+      .filter((session) => activeHits.has(session.id))
       .map((session) => session.cluster),
   );
   const isNodeHit = (node: NeuralNode) =>
     node.kind === "session"
-      ? hitSessions.has(node.id)
+      ? activeHits.has(node.id)
       : activeClusters.has(node.cluster);
 
   for (const link of neuralLinks) {
@@ -348,13 +367,18 @@ canvas.addEventListener("mousemove", (event) => {
   const rect = canvas.getBoundingClientRect();
   tip.innerHTML = "";
   const title = document.createElement("div");
+  title.className = "neural-tip-title";
   title.style.color = node.kind === "cluster" ? clusterColor(node.cluster) : "#7fd6a8";
   title.textContent = `${node.label}${node.kind === "cluster" ? " · topic hub" : ""}`;
+  const meta = document.createElement("div");
+  meta.className = "neural-tip-meta";
+  meta.textContent = `${node.segments} segments · ${node.clusterLabel}`;
   const body = document.createElement("div");
-  body.textContent = node.summary;
-  tip.append(title, body);
-  tip.style.left = `${Math.min(event.clientX - rect.left + 14, width - 274)}px`;
-  tip.style.top = `${Math.min(event.clientY - rect.top + 14, height - 120)}px`;
+  body.className = "neural-tip-body";
+  body.textContent = node.summary || "No summary available.";
+  tip.append(title, meta, body);
+  tip.style.left = `${Math.min(event.clientX - rect.left + 16, width - 380)}px`;
+  tip.style.top = `${Math.min(event.clientY - rect.top + 16, height - 190)}px`;
   tip.classList.add("show");
 });
 
@@ -363,35 +387,114 @@ canvas.addEventListener("mouseleave", () => {
   tip.classList.remove("show");
 });
 
-canvas.addEventListener("click", (event) => {
-  const node = nearestNeural(event);
-  if (!node) return;
+function sameSet(left: Set<string> | null, right: Set<string>): boolean {
+  if (!left || left.size !== right.size) return false;
+  for (const value of left) if (!right.has(value)) return false;
+  return true;
+}
+
+function setManualHits(next: Set<string> | null) {
+  manualHits = next;
+  clearFocus.classList.toggle("hidden", !manualHits);
+}
+
+function toggleNodeFocus(node: NeuralNode) {
   if (node.kind === "session") {
-    openConversation(node.id);
-    hitSessions = new Set([node.id]);
+    const next = new Set([node.id]);
+    setManualHits(sameSet(manualHits, next) ? null : next);
     return;
   }
-  hitSessions = new Set(
+  const members = new Set(
     neuralData.nodes
       .filter((session) => session.cluster === node.cluster)
       .map((session) => session.id),
   );
+  setManualHits(sameSet(manualHits, members) ? null : members);
+}
+
+canvas.addEventListener("click", (event) => {
+  const node = nearestNeural(event);
+  if (!node) return;
+  if (clickTimer) {
+    clearTimeout(clickTimer);
+    clickTimer = null;
+    return;
+  }
+  clickTimer = setTimeout(() => {
+    clickTimer = null;
+    toggleNodeFocus(node);
+  }, 180);
 });
+
+canvas.addEventListener("dblclick", (event) => {
+  if (clickTimer) {
+    clearTimeout(clickTimer);
+    clickTimer = null;
+  }
+  const node = nearestNeural(event);
+  if (node?.kind === "session") openConversation(node.id);
+});
+
+clearFocus.addEventListener("click", () => setManualHits(null));
+
+function updateGraphCount() {
+  const range = activeRange.start
+    ? `${activeRange.start} → ${activeRange.end}`
+    : "all days";
+  graphCount.textContent = `${neuralData.nodes.length} neurons / ${neuralData.clusters.length} hubs · ${range}`;
+}
 
 async function loadData() {
   try {
-    const response = await fetch("/api/neural");
+    const params = new URLSearchParams();
+    if (activeRange.start) params.set("start", activeRange.start);
+    if (activeRange.end) params.set("end", activeRange.end);
+    const suffix = params.toString() ? `?${params}` : "";
+    const response = await fetch(`/api/neural${suffix}`);
     if (!response.ok) throw new Error(`neural ${response.status}`);
     neuralData = await response.json();
+    const days: string[] = neuralData.days ?? [];
+    if (days.length) {
+      startDateInput.min = days[0];
+      startDateInput.max = days[days.length - 1];
+      endDateInput.min = days[0];
+      endDateInput.max = days[days.length - 1];
+    }
+    startDateInput.value = activeRange.start ?? "";
+    endDateInput.value = activeRange.end ?? "";
     buildNeural();
     resize();
     renderLegend();
-    graphCount.textContent = `${neuralData.nodes.length} neurons / ${neuralData.clusters.length} hubs`;
+    updateGraphCount();
     draw();
   } catch (error) {
     graphCount.textContent = `neural view unavailable: ${String(error)}`;
   }
 }
+
+function applyDateRange() {
+  let start = startDateInput.value || null;
+  let end = endDateInput.value || null;
+  if (start && !end) end = start;
+  if (end && !start) start = end;
+  if (start && end && start > end) [start, end] = [end, start];
+  activeRange = { start, end };
+  startDateInput.value = start ?? "";
+  endDateInput.value = end ?? "";
+  setManualHits(null);
+  void loadData();
+}
+
+function clearDateRange() {
+  startDateInput.value = "";
+  endDateInput.value = "";
+  activeRange = { start: null, end: null };
+  setManualHits(null);
+  void loadData();
+}
+
+applyRange.addEventListener("click", applyDateRange);
+clearRange.addEventListener("click", clearDateRange);
 
 async function checkHealth() {
   try {
@@ -474,12 +577,19 @@ async function submitQuery(event: Event) {
     const response = await fetch("/api/ask", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ query, limit: 8, exact: exactToggle.checked }),
+      body: JSON.stringify({
+        query,
+        limit: 8,
+        exact: exactToggle.checked,
+        start: activeRange.start,
+        end: activeRange.end,
+      }),
     });
     if (!response.ok) throw new Error(`ask ${response.status}`);
     const payload: AnswerPayload = await response.json();
     responseBox.innerHTML = "";
     hitSessions = new Set(payload.sessions);
+    setManualHits(null);
     renderAnswer(responseBox, payload);
     messages.scrollTop = messages.scrollHeight;
   } catch (error) {

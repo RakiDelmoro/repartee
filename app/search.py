@@ -36,20 +36,14 @@ RRF_K = 60
 EMBED_BATCH = 16
 EMBED_MAX_TOKENS = 512
 
-_TOPIC_STOPWORDS = {
-    "the", "and", "for", "that", "this", "with", "from", "where", "what",
-    "when", "which", "who", "how", "did", "does", "was", "were", "are",
-    "you", "your", "our", "about", "into", "over", "then", "than", "them",
-    "they", "have", "has", "had", "not", "but", "can", "could", "would",
-    "there", "their", "will", "just", "like", "okay", "yeah", "well",
-    "back", "one", "come", "only", "week", "know", "she", "need", "here",
-    "down", "don", "all", "put", "because", "very", "get", "right", "side",
-    "something", "find", "use", "lot", "problem", "think", "some", "now",
-    "want", "through", "two", "top", "add", "eight", "frame", "meter",
-    "floor", "each", "everything", "too", "hot", "temperatures", "thing",
-    "things", "going", "gonna", "really", "actually", "maybe", "much", "out", "off", "got", "make", "made", "yes", "no", "alright", "sure", "done",
-    "watching", "watch", "play", "playing", "house", "patio", "uncle", "dog",
-    "cat", "guy", "guys", "little", "big", "time", "people",
+_ASR_FILLERS = {
+    "okay", "yeah", "yes", "right", "know", "think", "going", "gonna",
+    "actually", "maybe", "thing", "things", "really", "well", "watching",
+    "house", "patio", "guy", "guys", "like", "just", "so", "now", "only",
+    "back", "one", "two", "out", "up", "down", "get", "got", "make",
+    "made", "want", "need", "much", "could", "would", "should", "come", "don", "week", "speech", "phase",
+    "january", "february", "march", "april", "may", "june", "july",
+    "august", "september", "october", "november", "december",
 }
 
 
@@ -537,24 +531,38 @@ class Index:
         return row is not None
 
     def _lexical(
-        self, conn: sqlite3.Connection, query: str
+        self,
+        conn: sqlite3.Connection,
+        query: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> list[dict[str, Any]]:
         expression = fts_query(query)
         if not expression:
             return []
+        conditions = ["segments_fts MATCH ?"]
+        params: list[Any] = [expression]
+        if start_date:
+            conditions.append("substr(session.started_at, 1, 10) >= ?")
+            params.append(start_date)
+        if end_date:
+            conditions.append("substr(session.started_at, 1, 10) <= ?")
+            params.append(end_date)
+        params.append(FTS_LIMIT)
         try:
             rows = conn.execute(
-                """
+                f"""
                 SELECT s.id AS segment_id, s.session_id, s.kind, s.seq,
                        s.text, s.char_start, s.char_end, s.start_s, s.end_s,
                        bm25(segments_fts) AS bm
                 FROM segments_fts
                 JOIN segments s ON s.id = segments_fts.rowid
-                WHERE segments_fts MATCH ?
+                JOIN sessions session ON session.id = s.session_id
+                WHERE {' AND '.join(conditions)}
                 ORDER BY bm
                 LIMIT ?
                 """,
-                (expression, FTS_LIMIT),
+                params,
             ).fetchall()
         except sqlite3.OperationalError:
             log.warning("invalid FTS query: %s", query, exc_info=True)
@@ -568,16 +576,28 @@ class Index:
         embedder: Embedder,
         *,
         limit: int = FTS_LIMIT,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> list[dict[str, Any]]:
         import numpy as np
 
+        conditions = ["g.embedding IS NOT NULL"]
+        params: list[Any] = []
+        if start_date:
+            conditions.append("substr(session.started_at, 1, 10) >= ?")
+            params.append(start_date)
+        if end_date:
+            conditions.append("substr(session.started_at, 1, 10) <= ?")
+            params.append(end_date)
         rows = conn.execute(
-            """
-            SELECT id AS segment_id, session_id, kind, seq, text,
-                   char_start, char_end, start_s, end_s, embedding
-            FROM segments
-            WHERE embedding IS NOT NULL
-            """
+            f"""
+            SELECT g.id AS segment_id, g.session_id, g.kind, g.seq, g.text,
+                   g.char_start, g.char_end, g.start_s, g.end_s, g.embedding
+            FROM segments g
+            JOIN sessions session ON session.id = g.session_id
+            WHERE {' AND '.join(conditions)}
+            """,
+            params,
         ).fetchall()
         if not rows:
             return []
@@ -603,6 +623,8 @@ class Index:
         embedder: Embedder | None = None,
         lexical_only: bool = False,
         exact: bool = False,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> list[dict[str, Any]]:
         query = query.strip()
         if not query:
@@ -614,14 +636,20 @@ class Index:
         conn = self._connect()
         try:
             meta = self._meta(conn)
-            lexical = self._lexical(conn, query)
+            lexical = self._lexical(conn, query, start_date, end_date)
             semantic: list[dict[str, Any]] = []
             if not lexical_only and not exact and self._has_embeddings(conn):
                 try:
                     if embedder is None and meta.get("embedding_model"):
                         embedder = Embedder(meta["embedding_model"])
                     if embedder is not None:
-                        semantic = self._semantic(conn, query, embedder)
+                        semantic = self._semantic(
+                            conn,
+                            query,
+                            embedder,
+                            start_date=start_date,
+                            end_date=end_date,
+                        )
                 except Exception:
                     log.exception("semantic search unavailable; using lexical only")
             fused = reciprocal_rank_fusion(
@@ -666,10 +694,32 @@ class Index:
         finally:
             conn.close()
 
-    def neural(self, *, max_clusters: int = 6) -> dict[str, Any]:
+    def neural(
+        self,
+        *,
+        max_clusters: int = 6,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
         """Conversation neurons, topic hubs, and semantic links for the UI."""
+        date_conditions: list[str] = []
+        date_params: list[str] = []
+        if start_date:
+            date_conditions.append("substr(s.started_at, 1, 10) >= ?")
+            date_params.append(start_date)
+        if end_date:
+            date_conditions.append("substr(s.started_at, 1, 10) <= ?")
+            date_params.append(end_date)
+        date_where = (
+            "WHERE " + " AND ".join(date_conditions)
+            if date_conditions
+            else ""
+        )
+        import math
+
         import numpy as np
         from sklearn.cluster import KMeans
+        from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
 
         if not self.exists():
             raise FileNotFoundError(
@@ -677,31 +727,54 @@ class Index:
             )
         conn = self._connect()
         try:
+            days = [
+                str(row["day"])
+                for row in conn.execute(
+                    """
+                    SELECT DISTINCT substr(started_at, 1, 10) AS day
+                    FROM sessions
+                    WHERE started_at IS NOT NULL
+                    ORDER BY day
+                    """
+                )
+            ]
             sessions = [
                 dict(row)
                 for row in conn.execute(
-                    """
+                    f"""
                     SELECT s.id, s.path, s.device, s.started_at, s.duration_s,
                            COUNT(g.id) AS segments,
                            MIN(CASE WHEN g.kind = 'summary' THEN g.text END) AS summary
                     FROM sessions s
                     LEFT JOIN segments g ON g.session_id = s.id
+                    {date_where}
                     GROUP BY s.id
                     ORDER BY s.started_at, s.id
-                    """
+                    """,
+                    date_params,
                 )
             ]
             if not sessions:
-                return {"nodes": [], "links": [], "clusters": []}
+                return {"nodes": [], "links": [], "clusters": [], "days": days}
 
+            row_conditions = ["g.embedding IS NOT NULL"]
+            row_params: list[str] = []
+            if start_date:
+                row_conditions.append("substr(s.started_at, 1, 10) >= ?")
+                row_params.append(start_date)
+            if end_date:
+                row_conditions.append("substr(s.started_at, 1, 10) <= ?")
+                row_params.append(end_date)
             rows = conn.execute(
-                """
+                f"""
                 SELECT g.id AS segment_id, g.session_id, g.kind, g.seq,
                        g.text, g.embedding
                 FROM segments g
-                WHERE g.embedding IS NOT NULL
+                JOIN sessions s ON s.id = g.session_id
+                WHERE {' AND '.join(row_conditions)}
                 ORDER BY g.session_id, g.kind, g.seq
-                """
+                """,
+                row_params,
             ).fetchall()
             if rows:
                 vectors = np.vstack(
@@ -718,27 +791,51 @@ class Index:
             else:
                 labels = np.array([], dtype=int)
 
+            stopwords = set(ENGLISH_STOP_WORDS) | _ASR_FILLERS
             cluster_tokens: dict[int, Counter[str]] = {}
             point_counts = Counter(int(label) for label in labels)
             for row, cluster in zip(rows, labels):
                 tokens = [
                     token
                     for token in re.findall(r"[a-z0-9]+", str(row["text"]).lower())
-                    if len(token) > 2 and token not in _TOPIC_STOPWORDS
+                    if len(token) > 2 and token not in stopwords
                 ]
                 cluster_tokens.setdefault(int(cluster), Counter()).update(tokens)
 
+            document_frequency: Counter[str] = Counter()
+            for counter in cluster_tokens.values():
+                document_frequency.update(counter.keys())
+
+            cluster_count = max(1, len(cluster_tokens))
+            average_terms = (
+                sum(sum(counter.values()) for counter in cluster_tokens.values())
+                / cluster_count
+            )
             clusters: list[dict[str, Any]] = []
             for cluster_id, counter in sorted(cluster_tokens.items()):
+                total = max(1, sum(counter.values()))
                 scored = sorted(
-                    counter.items(), key=lambda item: (item[1], item[0]), reverse=True
+                    (
+                        (
+                            term,
+                            (count / total)
+                            * math.log(
+                                1 + average_terms / max(1, document_frequency[term])
+                            ),
+                            count,
+                        )
+                        for term, count in counter.items()
+                    ),
+                    key=lambda item: (item[1], item[2], item[0]),
+                    reverse=True,
                 )
-                terms = [term for term, count in scored if count >= 2][:2]
+                minimum = 3 if point_counts[cluster_id] >= 10 else 1
+                terms = [term for term, _, count in scored if count >= minimum][:2]
                 clusters.append(
                     {
                         "id": cluster_id,
                         "count": int(point_counts[cluster_id]),
-                        "label": " / ".join(terms) if terms else "conversation",
+                        "label": " / ".join(terms) if terms else "misc",
                     }
                 )
             labels_by_cluster = {
@@ -819,6 +916,11 @@ class Index:
                     )
                     degree[left] += 1
                     degree[right] += 1
-            return {"nodes": nodes, "links": links, "clusters": clusters}
+            return {
+                "nodes": nodes,
+                "links": links,
+                "clusters": clusters,
+                "days": days,
+            }
         finally:
             conn.close()

@@ -14,7 +14,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Sequence
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from . import config, knowledge_base
 from .search import Embedder, Index
@@ -150,6 +150,8 @@ class SearchService:
                 embedder=self.embedder,
                 lexical_only=bool(payload.get("lexical_only", False)),
                 exact=bool(payload.get("exact", False)),
+                start_date=payload.get("start") or None,
+                end_date=payload.get("end") or None,
             )
 
     def answer(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -163,9 +165,15 @@ class SearchService:
             "sessions": sorted({str(row["id"]) for row in rows}),
         }
 
-    def neural(self) -> dict[str, Any]:
+    def neural(
+        self,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
         with self.lock:
-            return self.index.neural()
+            return self.index.neural(
+                start_date=start_date, end_date=end_date
+            )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -204,7 +212,16 @@ class Handler(BaseHTTPRequestHandler):
             if path in {"/health", "/api/health"}:
                 self._send(200, self.service.health())
             elif path == "/api/neural":
-                self._send(200, self.service.neural())
+                query = parse_qs(urlparse(self.path).query)
+                start = (query.get("start") or [None])[0]
+                end = (query.get("end") or [None])[0]
+                if start and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start):
+                    self._send(400, {"error": "invalid start date"})
+                    return
+                if end and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end):
+                    self._send(400, {"error": "invalid end date"})
+                    return
+                self._send(200, self.service.neural(start, end))
             elif path.startswith("/api/conversation/"):
                 session_id = unquote(path.rsplit("/", 1)[-1])
                 row = knowledge_base.get(

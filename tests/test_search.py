@@ -143,6 +143,16 @@ def test_build_and_query_hybrid_index(tmp_path: Path):
     for link in neural["links"]:
         assert link["source"] != link["target"]
 
+    scoped = index.neural(start_date="2026-11-29", end_date="2026-11-29")
+    assert {node["id"] for node in scoped["nodes"]} == {"rebar-session"}
+    scoped_exact = index.search(
+        "rebar",
+        exact=True,
+        start_date="2026-11-29",
+        end_date="2026-11-29",
+    )
+    assert {row["id"] for row in scoped_exact} == {"rebar-session"}
+
 
 def test_compose_answer_chooses_relevant_sentence():
     rows = [

@@ -132,7 +132,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
+  flex-wrap: wrap;
   z-index: 3;
 }
 
@@ -174,23 +175,99 @@ body {
   background: rgba(5, 7, 12, 0.55);
 }
 
+.date-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+}
+
+.date-filter input {
+  color-scheme: dark;
+  background: rgba(5, 7, 12, 0.78);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--text);
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  padding: 8px 10px;
+  min-width: 140px;
+}
+
+.date-filter button {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(122, 168, 196, 0.1);
+  color: var(--muted);
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  padding: 8px 12px;
+  cursor: pointer;
+}
+
+.date-filter button:hover {
+  color: var(--text);
+  border-color: rgba(127, 214, 168, 0.45);
+}
+
+.clear-focus {
+  border: 1px solid rgba(127, 214, 168, 0.45);
+  background: rgba(127, 214, 168, 0.1);
+  color: var(--green);
+  border-radius: 999px;
+  padding: 5px 10px;
+  font-family: ui-monospace, monospace;
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+
+.clear-focus.hidden {
+  display: none;
+}
+
 .neural-tip {
   position: absolute;
   display: none;
-  max-width: 260px;
-  padding: 8px 10px;
+  width: 360px;
+  max-width: calc(100vw - 40px);
+  padding: 14px 16px;
   border: 1px solid var(--line);
-  border-radius: 9px;
-  background: rgba(5, 7, 12, 0.94);
+  border-radius: 11px;
+  background: rgba(5, 7, 12, 0.97);
   color: var(--text);
-  font-size: 10px;
-  line-height: 1.45;
+  font-size: 12px;
+  line-height: 1.6;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.45);
   pointer-events: none;
   z-index: 4;
 }
 
 .neural-tip.show {
   display: block;
+}
+
+.neural-tip-title {
+  color: var(--green);
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.neural-tip-meta {
+  color: var(--muted);
+  font-family: ui-monospace, monospace;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  margin-bottom: 8px;
+}
+
+.neural-tip-body {
+  color: #c4d3e2;
+  font-size: 12px;
+  line-height: 1.6;
 }
 
 .graph-hud {

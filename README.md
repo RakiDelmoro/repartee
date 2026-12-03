@@ -299,9 +299,15 @@ Open <http://127.0.0.1:3000>. The left panel is a neural map:
 - 6 topic-hub neurons
 - curved semantic connections between related conversations and hubs
 - query hits glow soft green
-- hover for a summary
-- click a conversation neuron to open it
-- click a topic hub to isolate that topic's conversations
+- hover for a larger summary card
+- click a neuron or hub to highlight it; `× clear focus` restores the query highlights
+- double-click a conversation neuron to open its transcript
+
+The date controls above the neural map choose an inclusive start/end day. The map
+and chat both filter to conversations whose `started_at` falls in that range.
+`All` removes the filter. Knowledge-base entries are already stored one folder
+per day (`knowledge-base/YYYY-MM-DD/`); the UI filters by metadata rather than
+renaming folders.
 
 The chat panel returns one grounded answer, not a wall of cards. It uses the
 retrieved excerpt that best matches the question, cites the conversation time,
@@ -311,8 +317,8 @@ restricts the answer to the requested words/numbers.
 API surface:
 
 ```text
-POST /api/ask   {query, limit, exact} -> {answer, sources, sessions}
-GET  /api/neural
+POST /api/ask    {query, limit, exact, start?, end?}
+GET  /api/neural?start=YYYY-MM-DD&end=YYYY-MM-DD
 GET  /api/conversation/<id>
 GET  /health
 ```
