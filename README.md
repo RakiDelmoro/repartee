@@ -55,7 +55,7 @@ bun run dev:web
 
 ```bash
 # Ubuntu WSL terminal
-cd /mnt/c/Users/Rakii/repartee
+cd /path/to/repartee       # e.g. /mnt/c/Users/<you>/repartee on Windows
 bun install
 bun run receiver
 ```
