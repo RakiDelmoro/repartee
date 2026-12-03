@@ -1,10 +1,32 @@
 {
-  "name": "repartee-web",
+  "name": "repartee",
   "private": true,
   "type": "module",
+  "engines": {
+    "bun": ">=1.4.0"
+  },
   "scripts": {
     "dev": "bun run dev.ts",
     "dev:web": "REPARTEE_DEV_CAPTURE=0 bun run dev.ts",
-    "build": "bun build web/src/main.ts --outdir web/dist --target browser"
+    "receiver": "bun run src/cli.ts receiver",
+    "worker": "bun run src/cli.ts worker",
+    "web": "bun run src/cli.ts serve",
+    "index": "bun run src/cli.ts index",
+    "search": "bun run src/cli.ts search",
+    "conversations": "bun run src/cli.ts conversations",
+    "show": "bun run src/cli.ts show",
+    "process": "bun run src/cli.ts process",
+    "transcribe": "bun run src/cli.ts transcribe",
+    "build": "bun build web/src/main.ts --outdir web/dist --target browser --entry-naming app.js",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "bun-serial": "^0.9.0",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
   }
 }

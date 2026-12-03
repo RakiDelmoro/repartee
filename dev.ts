@@ -1,153 +1,128 @@
-import { startServer } from "./server.ts";
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { ensureDirs } from "./src/config.ts";
+import { appServices, inferenceServices, type ServiceSpec } from "./src/services.ts";
 
-const ROOT = import.meta.dir;
-const Python = `${ROOT}/.venv/bin/repartee`;
-const API_URL = process.env.REPARTEE_API_URL ?? "http://127.0.0.1:8787";
-const CAPTURE = process.env.REPARTEE_DEV_CAPTURE !== "0";
-const SERIAL = process.env.REPARTEE_SERIAL ?? "/dev/ttyACM0";
-const SERIAL_READY = SERIAL.startsWith("/dev/")
-  ? existsSync(`/sys/class/tty/${basename(SERIAL)}`)
-  : existsSync(SERIAL);
-const KNOWLEDGE_BASE = process.env.REPARTEE_KNOWLEDGE_BASE ?? `${ROOT}/knowledge-base`;
+const RESTART_MS = 2_000;
 
-const children: Bun.Subprocess[] = [];
-let startedCapture = false;
-let indexing = false;
-let indexPending = false;
-let indexPoll: ReturnType<typeof setInterval> | null = null;
-let lastSignature = "";
-
-async function healthy(): Promise<boolean> {
-  try {
-    const response = await fetch(`${API_URL}/health`, {
-      signal: AbortSignal.timeout(800),
-    });
-    return response.ok;
-  } catch {
-    return false;
-  }
+interface Child {
+  spec: ServiceSpec;
+  process: Bun.Subprocess;
+  stopping: boolean;
 }
 
-function spawn(cmd: string[], extra: Record<string, string> = {}) {
-  const child = Bun.spawn({
-    cmd,
-    cwd: ROOT,
-    env: { ...process.env, ...extra },
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  children.push(child);
-  return child;
-}
+const children = new Set<Child>();
+let stopping = false;
 
-async function stopCapture() {
-  if (!startedCapture) return;
-  const child = Bun.spawn({
-    cmd: ["bash", `${ROOT}/scripts/stop.sh`],
-    cwd: ROOT,
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  await child.exited;
-}
-
-function knowledgeSignature(): string {
-  const files: string[] = [];
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(path);
-      } else if (entry.name.endsWith(".md")) {
-        files.push(`${path}:${statSync(path).mtimeMs}`);
+function prefixLines(
+  stream: ReadableStream<Uint8Array>,
+  name: string,
+): Promise<void> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  return (async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newline = buffer.indexOf("\n");
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        if (line) console.log(`[${name}] ${line}`);
+        newline = buffer.indexOf("\n");
       }
     }
+    if (buffer) console.log(`[${name}] ${buffer}`);
+  })();
+}
+
+function start(spec: ServiceSpec): void {
+  const child: Child = {
+    spec,
+    stopping: false,
+    process: Bun.spawn({
+      cmd: spec.cmd,
+      cwd: process.cwd(),
+      env: { ...process.env, ...spec.env },
+      stdout: "pipe",
+      stderr: "pipe",
+    }),
   };
-  try {
-    walk(KNOWLEDGE_BASE);
-  } catch {
-    return "";
+  children.add(child);
+  if (child.process.stdout instanceof ReadableStream) {
+    void prefixLines(child.process.stdout, spec.name);
   }
-  return files.sort().join("|");
+  if (child.process.stderr instanceof ReadableStream) {
+    void prefixLines(child.process.stderr, spec.name);
+  }
+
+  void child.process.exited.then((code) => {
+    children.delete(child);
+    if (stopping || child.stopping) return;
+    console.error(
+      `[dev] ${spec.name} exited (${code}); restarting in ${RESTART_MS / 1000}s`,
+    );
+    setTimeout(() => {
+      if (!stopping && !child.stopping) start(spec);
+    }, RESTART_MS);
+  });
 }
 
-async function runIndex() {
-  if (indexing) {
-    indexPending = true;
-    return;
+async function waitHealthy(spec: ServiceSpec, timeoutMs = 180_000): Promise<boolean> {
+  if (!spec.health) return true;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(spec.health, {
+        signal: AbortSignal.timeout(1_000),
+      });
+      if (response.ok) return true;
+    } catch {
+      // Keep waiting until the server binds.
+    }
+    await Bun.sleep(500);
   }
-  indexing = true;
-  console.log("indexing new knowledge-base entries…");
-  const child = spawn([Python, "index"]);
-  await child.exited;
-  indexing = false;
-  if (indexPending) {
-    indexPending = false;
-    void runIndex();
-  }
+  return false;
 }
 
-function watchKnowledgeBase() {
-  lastSignature = knowledgeSignature();
-  indexPoll = setInterval(() => {
-    const signature = knowledgeSignature();
-    if (signature === lastSignature) return;
-    lastSignature = signature;
-    void runIndex();
-  }, 3000);
-}
-
-async function cleanup() {
-  if (indexPoll) clearInterval(indexPoll);
+async function shutdown(): Promise<void> {
+  if (stopping) return;
+  stopping = true;
+  console.log("[dev] stopping services");
   for (const child of children) {
-    if (child.exitCode === null) child.kill("SIGTERM");
+    child.stopping = true;
+    child.process.kill("SIGTERM");
   }
-  await stopCapture();
+  await Promise.all(
+    [...children].map(async (child) => {
+      await Promise.race([
+        child.process.exited,
+        Bun.sleep(3_000).then(() => child.process.kill("SIGKILL")),
+      ]);
+    }),
+  );
+  process.exit(0);
 }
 
-process.on("SIGINT", async () => {
-  await cleanup();
-  process.exit(130);
-});
-process.on("SIGTERM", async () => {
-  await cleanup();
-  process.exit(143);
-});
+process.once("SIGINT", () => void shutdown());
+process.once("SIGTERM", () => void shutdown());
 
-if (!(await healthy())) {
-  console.log("starting Python search API…");
-  const api = spawn([Python, "serve", "--host", "127.0.0.1", "--port", "8787"]);
-  for (let i = 0; i < 120; i++) {
-    if (await healthy()) break;
-    if (api.exitCode !== null) break;
-    await Bun.sleep(1000);
-  }
-  if (!(await healthy())) {
-    console.error("Python search API did not become ready");
-    await cleanup();
-    process.exit(1);
-  }
-} else {
-  console.log("using existing Python search API");
-}
+ensureDirs();
 
-if (CAPTURE) {
-  if (!SERIAL_READY) {
-    console.log(`skipping capture: serial device ${SERIAL} not present`);
-  } else {
-    const running = Bun.spawnSync(["pgrep", "-f", "scripts/supervise.sh"]);
-    if (running.exitCode !== 0) {
-      console.log("starting receiver + worker…");
-      const child = spawn(["bash", `${ROOT}/scripts/start.sh`]);
-      await child.exited;
-      startedCapture = child.exitCode === 0;
-    } else {
-      console.log("receiver + worker already running");
+const inference = inferenceServices();
+for (const spec of inference) start(spec);
+if (inference.length) {
+  const states = await Promise.all(
+    inference.map(async (spec) => [spec.name, await waitHealthy(spec)] as const),
+  );
+  for (const [name, healthy] of states) {
+    if (!healthy) {
+      console.error(`[dev] ${name} did not become healthy; continuing without it`);
     }
   }
 }
 
-watchKnowledgeBase();
-startServer();
+for (const spec of appServices()) start(spec);
+
+console.log("[dev] ready — Ctrl-C stops everything");
+await new Promise<void>(() => {});

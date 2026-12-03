@@ -14,5 +14,7 @@
     // A named volume keeps them across rebuilds; avoids Windows bind-mount slowness.
     "mounts": ["source=omp-home,target=/root/.omp,type=volume"],
 
-    "remoteUser": "root"
+    "remoteUser": "root",
+    "postCreateCommand": "bun install && bash .devcontainer/setup-models.sh",
+    "postStartCommand": "bun install --frozen-lockfile && bash .devcontainer/setup-models.sh"
 }

@@ -32,3 +32,4 @@ speaker_a.flac
 *.mp4
 node_modules/
 web/dist/
+.env

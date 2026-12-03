@@ -1,53 +1,59 @@
 name: repartee
 
-# The receiver and worker are deliberately separate services. They share the
-# durable data/ queue; the worker only reads a finished *.wav.done. A crash or
-# restart of one does not take down the other.
+x-app-image: &app-image
+  image: repartee-app
+  build:
+    context: .
+    dockerfile: Dockerfile
+    target: app
+
 x-app: &app
+  <<: *app-image
   init: true
   restart: unless-stopped
   working_dir: /app
+  environment:
+    REPARTEE_DATA: /app/data
+    REPARTEE_KNOWLEDGE_BASE: /app/knowledge-base
+    REPARTEE_INFERENCE_URL: http://omni:8080/v1
+    REPARTEE_EMBEDDINGS_URL: http://granite:8081/v1
+
+x-inference-image: &inference-image
+  image: repartee-inference
+  build:
+    context: .
+    dockerfile: Dockerfile.inference
+    args:
+      CUDA_ARCHITECTURES: ${CUDA_ARCHITECTURES:-89}
 
 services:
-  receiver:
-    <<: *app
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: receiver
-    command: ["receiver"]
-    devices:
-      - /dev/ttyACM0:/dev/ttyACM0
+  omni:
+    <<: *inference-image
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 60s
+    command:
+      - -m
+      - ${REPARTEE_OMNI_GGUF:-/models/LFM3-Omni-2B-GGUF/LFM3-Omni-2B-Q4_K_M.gguf}
+      - --mmproj
+      - ${REPARTEE_MMPROJ_GGUF:-/models/LFM3-Omni-2B-GGUF/mmproj-LFM3-Omni-2B-Q8_0.gguf}
+      - -c
+      - "8192"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --reasoning
+      - "off"
+      - -ngl
+      - "99"
     volumes:
-      - ./data:/app/data
-    environment:
-      REPARTEE_SERIAL: /dev/ttyACM0
-      REPARTEE_DATA: /app/data
-    stop_grace_period: 10s
-
-  worker:
-    <<: *app
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: worker
-      args:
-        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}
-    command: ["worker"]
-    volumes:
-      - ./data:/app/data
-      - ./knowledge-base:/app/knowledge-base
-      # Set REPARTEE_MODEL_DIR to the host directory that holds the LFM3-Omni
-      # checkpoint. The container path is fixed so REPARTEE_STT_MODEL can be.
-      - ${REPARTEE_MODEL_DIR:-./models/LFM3-Omni-2B}:/models/LFM3-Omni-2B:ro
-    environment:
-      REPARTEE_DATA: /app/data
-      REPARTEE_KNOWLEDGE_BASE: /app/knowledge-base
-      REPARTEE_STT_MODEL: /models/LFM3-Omni-2B
-      REPARTEE_STT_DEVICE: cuda
-    stop_grace_period: 30s
-    # Requires the NVIDIA Container Toolkit. On Compose versions without
-    # non-swarm deploy device reservations, replace this with `gpus: all`.
+      - ./models:/models:ro
     deploy:
       resources:
         reservations:
@@ -55,3 +61,72 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+
+  granite:
+    <<: *inference-image
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    command:
+      - -m
+      - ${REPARTEE_EMBEDDING_GGUF:-/models/granite-embedding-english-r2-GGUF/granite-embedding-english-r2-Q8_0.gguf}
+      - --embeddings
+      - --pooling
+      - cls
+      - -c
+      - "8192"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8081"
+    volumes:
+      - ./models:/models:ro
+
+  receiver:
+    <<: *app
+    command: ["bun", "run", "src/cli.ts", "receiver"]
+    devices:
+      - /dev/ttyACM0:/dev/ttyACM0
+    volumes:
+      - ./data:/app/data
+    environment:
+      REPARTEE_DATA: /app/data
+      REPARTEE_SERIAL: /dev/ttyACM0
+    stop_grace_period: 10s
+
+  worker:
+    <<: *app
+    command: ["bun", "run", "src/cli.ts", "worker"]
+    depends_on:
+      omni:
+        condition: service_healthy
+      granite:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+      - ./knowledge-base:/app/knowledge-base
+    stop_grace_period: 30s
+
+  web:
+    <<: *app
+    command: ["bun", "run", "src/cli.ts", "serve"]
+    depends_on:
+      granite:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      REPARTEE_DATA: /app/data
+      REPARTEE_KNOWLEDGE_BASE: /app/knowledge-base
+      REPARTEE_INFERENCE_URL: http://omni:8080/v1
+      REPARTEE_EMBEDDINGS_URL: http://granite:8081/v1
+      REPARTEE_WEB_HOST: 0.0.0.0
+      REPARTEE_WEB_PORT: "3000"
+    volumes:
+      - ./data:/app/data
+      - ./knowledge-base:/app/knowledge-base
