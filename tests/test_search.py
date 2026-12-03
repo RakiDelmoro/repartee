@@ -133,11 +133,15 @@ def test_build_and_query_hybrid_index(tmp_path: Path):
     assert "semantic" in hybrid[0]["matched_by"]
     assert lexical_only[0]["id"] == "rebar-session"
 
-    graph = index.graph()
-    assert {node["id"] for node in graph["nodes"]} == {
+    neural = index.neural()
+    assert {node["id"] for node in neural["nodes"]} == {
         "anchor-session",
         "rebar-session",
     }
+    assert neural["clusters"]
+    assert all("cluster" in node for node in neural["nodes"])
+    for link in neural["links"]:
+        assert link["source"] != link["target"]
 
 
 def test_compose_answer_chooses_relevant_sentence():

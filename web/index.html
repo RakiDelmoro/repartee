@@ -22,10 +22,15 @@
 
       <main class="workspace">
         <section class="graph-panel">
-          <canvas id="graph" aria-label="Conversation similarity graph"></canvas>
+          <div class="graph-top">
+            <span id="graph-count">loading neurons…</span>
+          </div>
+          <canvas id="neural" aria-label="Neural map of conversations"></canvas>
+          <div id="neural-legend" class="neural-legend"></div>
+          <div id="neural-tip" class="neural-tip"></div>
           <div class="graph-hud">
-            <span id="graph-count">loading graph…</span>
-            <span class="hint">click a node to open a conversation</span>
+            <span id="graph-hint">hover a neuron · click to open · click a hub to isolate a topic</span>
+            <span class="hint">soft green = query match</span>
           </div>
         </section>
 

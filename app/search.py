@@ -19,11 +19,12 @@ import logging
 import re
 import sqlite3
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import config, knowledge_base
+from . import knowledge_base
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +35,22 @@ FTS_LIMIT = 50
 RRF_K = 60
 EMBED_BATCH = 16
 EMBED_MAX_TOKENS = 512
+
+_TOPIC_STOPWORDS = {
+    "the", "and", "for", "that", "this", "with", "from", "where", "what",
+    "when", "which", "who", "how", "did", "does", "was", "were", "are",
+    "you", "your", "our", "about", "into", "over", "then", "than", "them",
+    "they", "have", "has", "had", "not", "but", "can", "could", "would",
+    "there", "their", "will", "just", "like", "okay", "yeah", "well",
+    "back", "one", "come", "only", "week", "know", "she", "need", "here",
+    "down", "don", "all", "put", "because", "very", "get", "right", "side",
+    "something", "find", "use", "lot", "problem", "think", "some", "now",
+    "want", "through", "two", "top", "add", "eight", "frame", "meter",
+    "floor", "each", "everything", "too", "hot", "temperatures", "thing",
+    "things", "going", "gonna", "really", "actually", "maybe", "much", "out", "off", "got", "make", "made", "yes", "no", "alright", "sure", "done",
+    "watching", "watch", "play", "playing", "house", "patio", "uncle", "dog",
+    "cat", "guy", "guys", "little", "big", "time", "people",
+}
 
 
 @dataclass(frozen=True)
@@ -649,14 +666,10 @@ class Index:
         finally:
             conn.close()
 
-    def graph(self, *, max_neighbors: int = 3, threshold: float = 0.45) -> dict[str, Any]:
-        """Session-level graph for the UI.
-
-        Nodes are conversations.  Edges are cosine similarity between their
-        summary embeddings (falling back to all segment embeddings), capped so
-        the graph stays readable.
-        """
+    def neural(self, *, max_clusters: int = 6) -> dict[str, Any]:
+        """Conversation neurons, topic hubs, and semantic links for the UI."""
         import numpy as np
+        from sklearn.cluster import KMeans
 
         if not self.exists():
             raise FileNotFoundError(
@@ -669,63 +682,132 @@ class Index:
                 for row in conn.execute(
                     """
                     SELECT s.id, s.path, s.device, s.started_at, s.duration_s,
-                           COUNT(g.id) AS segment_count,
+                           COUNT(g.id) AS segments,
                            MIN(CASE WHEN g.kind = 'summary' THEN g.text END) AS summary
                     FROM sessions s
                     LEFT JOIN segments g ON g.session_id = s.id
                     GROUP BY s.id
-                    ORDER BY s.started_at DESC, s.id
+                    ORDER BY s.started_at, s.id
                     """
                 )
             ]
-            ids = [str(row["id"]) for row in sessions]
-            if not ids:
-                return {"nodes": [], "links": []}
+            if not sessions:
+                return {"nodes": [], "links": [], "clusters": []}
 
             rows = conn.execute(
                 """
-                SELECT session_id, kind, embedding
-                FROM segments
-                WHERE embedding IS NOT NULL
-                ORDER BY session_id, kind, seq
+                SELECT g.id AS segment_id, g.session_id, g.kind, g.seq,
+                       g.text, g.embedding
+                FROM segments g
+                WHERE g.embedding IS NOT NULL
+                ORDER BY g.session_id, g.kind, g.seq
                 """
             ).fetchall()
+            if rows:
+                vectors = np.vstack(
+                    [np.frombuffer(row["embedding"], dtype=np.float32) for row in rows]
+                )
+                n = len(rows)
+                if n >= 4:
+                    k = min(max_clusters, max(2, round(n / 24)), n)
+                    labels = KMeans(
+                        n_clusters=k, random_state=42, n_init=10
+                    ).fit_predict(vectors)
+                else:
+                    labels = np.zeros(n, dtype=int)
+            else:
+                labels = np.array([], dtype=int)
+
+            cluster_tokens: dict[int, Counter[str]] = {}
+            point_counts = Counter(int(label) for label in labels)
+            for row, cluster in zip(rows, labels):
+                tokens = [
+                    token
+                    for token in re.findall(r"[a-z0-9]+", str(row["text"]).lower())
+                    if len(token) > 2 and token not in _TOPIC_STOPWORDS
+                ]
+                cluster_tokens.setdefault(int(cluster), Counter()).update(tokens)
+
+            clusters: list[dict[str, Any]] = []
+            for cluster_id, counter in sorted(cluster_tokens.items()):
+                scored = sorted(
+                    counter.items(), key=lambda item: (item[1], item[0]), reverse=True
+                )
+                terms = [term for term, count in scored if count >= 2][:2]
+                clusters.append(
+                    {
+                        "id": cluster_id,
+                        "count": int(point_counts[cluster_id]),
+                        "label": " / ".join(terms) if terms else "conversation",
+                    }
+                )
+            labels_by_cluster = {
+                item["id"]: item["label"] for item in clusters
+            }
+
             summaries: dict[str, list[np.ndarray]] = {}
             all_vectors: dict[str, list[np.ndarray]] = {}
-            for row in rows:
-                vector = np.frombuffer(row["embedding"], dtype=np.float32)
+            for row, cluster in zip(rows, labels):
                 session_id = str(row["session_id"])
+                vector = np.frombuffer(row["embedding"], dtype=np.float32)
                 all_vectors.setdefault(session_id, []).append(vector)
                 if row["kind"] == "summary":
                     summaries.setdefault(session_id, []).append(vector)
 
-            vectors: dict[str, np.ndarray] = {}
-            for session_id in ids:
-                candidates = summaries.get(session_id) or all_vectors.get(session_id)
-                if not candidates:
-                    continue
-                vector = np.mean(np.vstack(candidates), axis=0)
-                norm = np.linalg.norm(vector)
-                if norm:
-                    vector = vector / norm
-                vectors[session_id] = vector
+            session_cluster_counts: dict[str, Counter[int]] = {}
+            for row, cluster in zip(rows, labels):
+                session_cluster_counts.setdefault(
+                    str(row["session_id"]), Counter()
+                )[int(cluster)] += 1
+            session_clusters = {
+                session_id: counter.most_common(1)[0][0]
+                for session_id, counter in session_cluster_counts.items()
+            }
 
-            ordered = [session_id for session_id in ids if session_id in vectors]
+            nodes = [
+                {
+                    "id": str(session["id"]),
+                    "label": (
+                        str(session["started_at"])[:16].replace("T", " ")
+                        if session["started_at"]
+                        else str(session["id"])
+                    ),
+                    "started_at": session["started_at"],
+                    "duration_s": session["duration_s"],
+                    "segments": int(session["segments"]),
+                    "summary": str(session["summary"] or "")[:180],
+                    "cluster": session_clusters.get(str(session["id"]), 0),
+                }
+                for session in sessions
+            ]
+
+            vector_ids = [
+                str(session["id"])
+                for session in sessions
+                if summaries.get(str(session["id"])) or all_vectors.get(str(session["id"]))
+            ]
             links: list[dict[str, Any]] = []
-            if len(ordered) > 1:
-                matrix = np.vstack([vectors[session_id] for session_id in ordered])
+            if len(vector_ids) > 1:
+                session_vectors = {}
+                for session_id in vector_ids:
+                    candidates = summaries.get(session_id) or all_vectors[session_id]
+                    vector = np.mean(np.vstack(candidates), axis=0)
+                    norm = np.linalg.norm(vector)
+                    if norm:
+                        vector = vector / norm
+                    session_vectors[session_id] = vector
+                matrix = np.vstack([session_vectors[session_id] for session_id in vector_ids])
                 similarity = matrix @ matrix.T
                 candidates: list[tuple[float, str, str]] = []
-                for i, left in enumerate(ordered):
-                    for j in range(i + 1, len(ordered)):
-                        right = ordered[j]
+                for i, left in enumerate(vector_ids):
+                    for j in range(i + 1, len(vector_ids)):
                         score = float(similarity[i, j])
-                        if score >= threshold:
-                            candidates.append((score, left, right))
+                        if score >= 0.45:
+                            candidates.append((score, left, vector_ids[j]))
                 candidates.sort(key=lambda item: item[0], reverse=True)
-                degree = {session_id: 0 for session_id in ordered}
+                degree = {session_id: 0 for session_id in vector_ids}
                 for score, left, right in candidates:
-                    if degree[left] >= max_neighbors or degree[right] >= max_neighbors:
+                    if degree[left] >= 3 or degree[right] >= 3:
                         continue
                     links.append(
                         {
@@ -737,24 +819,6 @@ class Index:
                     )
                     degree[left] += 1
                     degree[right] += 1
-
-            nodes = [
-                {
-                    "id": session_id,
-                    "label": (
-                        str(row["started_at"])[:16].replace("T", " ")
-                        if row["started_at"]
-                        else session_id
-                    ),
-                    "path": row["path"],
-                    "device": row["device"],
-                    "started_at": row["started_at"],
-                    "duration_s": row["duration_s"],
-                    "segments": int(row["segment_count"]),
-                    "summary": (row["summary"] or "")[:180],
-                }
-                for session_id, row in zip(ids, sessions)
-            ]
-            return {"nodes": nodes, "links": links}
+            return {"nodes": nodes, "links": links, "clusters": clusters}
         finally:
             conn.close()

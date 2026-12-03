@@ -293,22 +293,26 @@ bun run dev
 bun run dev:web
 ```
 
-Open <http://127.0.0.1:3000>. The graph shows conversation similarity; search
-results highlight matching nodes. Clicking a node or source opens the
-conversation.
+Open <http://127.0.0.1:3000>. The left panel is a neural map:
+
+- 9 conversation neurons, sized by transcript segment count
+- 6 topic-hub neurons
+- curved semantic connections between related conversations and hubs
+- query hits glow soft green
+- hover for a summary
+- click a conversation neuron to open it
+- click a topic hub to isolate that topic's conversations
 
 The chat panel returns one grounded answer, not a wall of cards. It uses the
 retrieved excerpt that best matches the question, cites the conversation time,
-and keeps the full source list behind a collapsed “sources” control. The graph
-highlights every conversation contributing to the answer. Exact mode restricts
-the answer to the requested words/numbers.
+and keeps the full source list behind a collapsed “sources” control. Exact mode
+restricts the answer to the requested words/numbers.
 
 API surface:
 
 ```text
-POST /api/ask      {query, limit, exact} -> {answer, sources, sessions}
-POST /api/search   {query, limit, exact} -> [hits]
-GET  /api/graph
+POST /api/ask   {query, limit, exact} -> {answer, sources, sessions}
+GET  /api/neural
 GET  /api/conversation/<id>
 GET  /health
 ```

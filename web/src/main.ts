@@ -1,10 +1,15 @@
-type GraphNode = {
+type TopicCluster = {
+  id: number;
+  count: number;
+  label: string;
+};
+
+type NeuralNodeData = {
   id: string;
   label: string;
-  started_at: string | null;
-  duration_s: number | null;
   segments: number;
   summary: string;
+  cluster: number;
 };
 
 type GraphLink = {
@@ -14,29 +19,52 @@ type GraphLink = {
   kind: string;
 };
 
-type Hit = {
-  id: string;
-  kind: string;
-  snippet: string;
-  text: string;
-  started_at: string | null;
-  score: number;
-  matched_by: string;
-  start_s: number | null;
-  end_s: number | null;
+type NeuralData = {
+  nodes: NeuralNodeData[];
+  links: GraphLink[];
+  clusters: TopicCluster[];
 };
 
-type LayoutNode = GraphNode & {
+type NeuralNode = {
+  id: string;
+  kind: "session" | "cluster";
+  label: string;
+  cluster: number;
+  radius: number;
+  summary: string;
   x: number;
   y: number;
   vx: number;
   vy: number;
 };
 
+type Hit = {
+  id: string;
+  kind: string;
+  snippet: string;
+  started_at: string | null;
+  matched_by: string;
+};
+
+type AnswerPayload = {
+  answer: string;
+  sources: Hit[];
+  sessions: string[];
+};
+
+const CLUSTER_COLORS = [
+  "#7aa8c4",
+  "#a78bfa",
+  "#f2c46d",
+  "#ff8fab",
+  "#9bb7ff",
+  "#6ee7d8",
+];
+
 const $ = <T extends HTMLElement>(selector: string): T =>
   document.querySelector(selector) as T;
 
-const canvas = $<HTMLCanvasElement>("#graph");
+const canvas = $<HTMLCanvasElement>("#neural");
 const ctx = canvas.getContext("2d")!;
 const messages = $<HTMLDivElement>("#messages");
 const form = $<HTMLFormElement>("#query-form");
@@ -45,16 +73,23 @@ const exactToggle = $<HTMLInputElement>("#exact");
 const status = $<HTMLDivElement>("#status");
 const statusText = $<HTMLSpanElement>("#status-text");
 const graphCount = $<HTMLSpanElement>("#graph-count");
+const legend = $<HTMLDivElement>("#neural-legend");
+const tip = $<HTMLDivElement>("#neural-tip");
 const drawer = $<HTMLElement>("#drawer");
 const drawerBody = $<HTMLDivElement>("#drawer-body");
 
-let nodes: LayoutNode[] = [];
-let links: GraphLink[] = [];
-let hits = new Set<string>();
-let selected: string | null = null;
+let neuralData: NeuralData = { nodes: [], links: [], clusters: [] };
+let neuralNodes: NeuralNode[] = [];
+let neuralLinks: GraphLink[] = [];
+let hitSessions = new Set<string>();
+let hoveredNeural: NeuralNode | null = null;
 let width = 0;
 let height = 0;
 let dpr = 1;
+
+function clusterColor(clusterId: number): string {
+  return CLUSTER_COLORS[clusterId % CLUSTER_COLORS.length];
+}
 
 function fmtDate(value: string | null): string {
   if (!value) return "unknown";
@@ -71,92 +106,122 @@ function resize() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 
-function layoutGraph(nextNodes: GraphNode[], nextLinks: GraphLink[]) {
-  resize();
-  const cx = width / 2;
-  const cy = height / 2;
-  const radius = Math.min(width, height) * 0.32;
-  nodes = nextNodes.map((node, index) => {
-    const angle = (index / Math.max(1, nextNodes.length)) * Math.PI * 2;
+function buildNeural() {
+  neuralNodes = neuralData.nodes.map((node, index) => {
+    const angle = (index / Math.max(1, neuralData.nodes.length)) * Math.PI * 2;
     return {
-      ...node,
-      x: cx + Math.cos(angle) * radius,
-      y: cy + Math.sin(angle) * radius,
+      id: node.id,
+      kind: "session",
+      label: node.label,
+      cluster: node.cluster,
+      radius: 10 + Math.sqrt(Math.max(1, node.segments)) * 1.7,
+      summary: node.summary,
+      x: 0.5 + Math.cos(angle) * 0.22,
+      y: 0.5 + Math.sin(angle) * 0.22,
       vx: 0,
       vy: 0,
     };
   });
-  links = nextLinks;
-  graphCount.textContent = `${nextNodes.length} nodes / ${nextLinks.length} links`;
-}
-
-function step() {
-  const cx = width / 2;
-  const cy = height / 2;
-  const byId = new Map(nodes.map((node) => [node.id, node]));
-
-  for (let i = 0; i < nodes.length; i++) {
-    for (let j = i + 1; j < nodes.length; j++) {
-      const a = nodes[i];
-      const b = nodes[j];
-      let dx = a.x - b.x;
-      let dy = a.y - b.y;
-      let dist2 = dx * dx + dy * dy;
-      if (dist2 < 1) {
-        dx = Math.random() - 0.5;
-        dy = Math.random() - 0.5;
-        dist2 = 1;
-      }
-      const force = 9000 / dist2;
-      const dist = Math.sqrt(dist2);
-      a.vx += (dx / dist) * force;
-      a.vy += (dy / dist) * force;
-      b.vx -= (dx / dist) * force;
-      b.vy -= (dy / dist) * force;
+  for (const cluster of neuralData.clusters) {
+    const angle = (cluster.id / Math.max(1, neuralData.clusters.length)) * Math.PI * 2;
+    neuralNodes.push({
+      id: `hub-${cluster.id}`,
+      kind: "cluster",
+      label: cluster.label,
+      cluster: cluster.id,
+      radius: 8 + Math.sqrt(cluster.count) * 1.2,
+      summary: `${cluster.count} transcript segments`,
+      x: 0.5 + Math.cos(angle) * 0.09,
+      y: 0.5 + Math.sin(angle) * 0.09,
+      vx: 0,
+      vy: 0,
+    });
+  }
+  neuralLinks = neuralData.links.map((link) => ({ ...link }));
+  for (const node of neuralNodes) {
+    if (node.kind === "session") {
+      neuralLinks.push({
+        source: node.id,
+        target: `hub-${node.cluster}`,
+        weight: 0.4,
+        kind: "member",
+      });
     }
   }
+}
 
-  for (const link of links) {
+function stepNeural() {
+  for (const node of neuralNodes) {
+    node.vx += (0.5 - node.x) * 0.0032;
+    node.vy += (0.5 - node.y) * 0.0032;
+  }
+  for (let i = 0; i < neuralNodes.length; i++) {
+    for (let j = i + 1; j < neuralNodes.length; j++) {
+      const a = neuralNodes[i];
+      const b = neuralNodes[j];
+      let dx = b.x - a.x;
+      let dy = b.y - a.y;
+      let distance = Math.hypot(dx, dy);
+      if (distance < 0.001) {
+        dx = Math.random() - 0.5;
+        dy = Math.random() - 0.5;
+        distance = Math.hypot(dx, dy);
+      }
+      const force = 0.000014 / (distance * distance + 0.0005);
+      const ux = dx / distance;
+      const uy = dy / distance;
+      a.vx -= ux * force;
+      a.vy -= uy * force;
+      b.vx += ux * force;
+      b.vy += uy * force;
+    }
+  }
+  const byId = new Map(neuralNodes.map((node) => [node.id, node]));
+  for (const link of neuralLinks) {
     const a = byId.get(link.source);
     const b = byId.get(link.target);
     if (!a || !b) continue;
     const dx = b.x - a.x;
     const dy = b.y - a.y;
-    const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-    const target = 170;
-    const force = (dist - target) * 0.008;
-    const fx = (dx / dist) * force;
-    const fy = (dy / dist) * force;
-    a.vx += fx;
-    a.vy += fy;
-    b.vx -= fx;
-    b.vy -= fy;
+    const distance = Math.hypot(dx, dy) || 1;
+    const target = a.kind === "cluster" || b.kind === "cluster" ? 0.12 : 0.17;
+    const force =
+      (distance - target) * 0.009 * (a.kind === "cluster" || b.kind === "cluster" ? 0.75 : 1);
+    const ux = dx / distance;
+    const uy = dy / distance;
+    a.vx += ux * force;
+    a.vy += uy * force;
+    b.vx -= ux * force;
+    b.vy -= uy * force;
   }
-
-  for (const node of nodes) {
-    node.vx += (cx - node.x) * 0.0015;
-    node.vy += (cy - node.y) * 0.0015;
-    node.vx *= 0.86;
-    node.vy *= 0.86;
+  for (const node of neuralNodes) {
+    node.vx *= 0.88;
+    node.vy *= 0.88;
     node.x += node.vx;
     node.y += node.vy;
-    node.x = Math.max(40, Math.min(width - 40, node.x));
-    node.y = Math.max(40, Math.min(height - 40, node.y));
+    const margin = 0.04 + node.radius / Math.max(width, height);
+    node.x = Math.max(0.16 + margin, Math.min(0.84 - margin, node.x));
+    node.y = Math.max(0.16 + margin, Math.min(0.82 - margin, node.y));
   }
 }
 
-function radiusFor(node: LayoutNode): number {
-  const base = 9 + Math.sqrt(Math.max(1, node.segments)) * 1.5;
-  const boost = hits.has(node.id) || selected === node.id ? 4 : 0;
-  return base + boost;
+function neuralPoint(node: NeuralNode): { x: number; y: number } {
+  return { x: node.x * width, y: node.y * height };
 }
 
-function draw(now: number) {
-  step();
+function renderLegend() {
+  legend.innerHTML = "";
+  for (const cluster of neuralData.clusters) {
+    const chip = document.createElement("span");
+    chip.className = "legend-chip";
+    const dot = document.createElement("i");
+    dot.style.background = clusterColor(cluster.id);
+    chip.append(dot, `${cluster.label} · ${cluster.count}`);
+    legend.appendChild(chip);
+  }
+}
 
-  ctx.clearRect(0, 0, width, height);
-
-  // subtle perspective grid
+function drawGrid() {
   ctx.strokeStyle = "rgba(60, 90, 120, 0.08)";
   ctx.lineWidth = 1;
   for (let x = 0; x < width; x += 48) {
@@ -171,93 +236,160 @@ function draw(now: number) {
     ctx.lineTo(width, y);
     ctx.stroke();
   }
+}
 
-  const byId = new Map(nodes.map((node) => [node.id, node]));
-  for (const link of links) {
+function draw() {
+  if (width === 0 || height === 0) resize();
+  stepNeural();
+  ctx.clearRect(0, 0, width, height);
+  drawGrid();
+  const active = hitSessions.size > 0;
+  const pulse = 0.5 + Math.sin(performance.now() / 500) * 0.25;
+  const byId = new Map(neuralNodes.map((node) => [node.id, node]));
+  const activeClusters = new Set(
+    neuralData.nodes
+      .filter((session) => hitSessions.has(session.id))
+      .map((session) => session.cluster),
+  );
+  const isNodeHit = (node: NeuralNode) =>
+    node.kind === "session"
+      ? hitSessions.has(node.id)
+      : activeClusters.has(node.cluster);
+
+  for (const link of neuralLinks) {
     const a = byId.get(link.source);
     const b = byId.get(link.target);
     if (!a || !b) continue;
-    const active = hits.has(a.id) && hits.has(b.id);
-    ctx.strokeStyle = active
-      ? `rgba(127, 214, 168, ${0.16 + link.weight * 0.32})`
-      : `rgba(90, 120, 150, ${0.08 + link.weight * 0.22})`;
-    ctx.lineWidth = active ? 1.2 : 0.8;
+    const start = neuralPoint(a);
+    const end = neuralPoint(b);
+    const activeLink = isNodeHit(a) && isNodeHit(b);
+    const midX = (start.x + end.x) / 2;
+    const midY = (start.y + end.y) / 2;
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const length = Math.hypot(dx, dy) || 1;
+    const bend = (link.kind === "member" ? 10 : 22) * (a.kind === "cluster" ? 1 : -1);
+    const controlX = midX + (-dy / length) * bend;
+    const controlY = midY + (dx / length) * bend;
+    ctx.globalAlpha = !active ? 0.7 : activeLink ? 1 : 0.22;
+    ctx.strokeStyle = activeLink
+      ? "rgba(127, 214, 168, 0.9)"
+      : "rgba(138, 184, 214, 0.58)";
+    ctx.lineWidth = activeLink ? 2.2 : 1.25;
     ctx.beginPath();
-    ctx.moveTo(a.x, a.y);
-    ctx.lineTo(b.x, b.y);
+    ctx.moveTo(start.x, start.y);
+    ctx.quadraticCurveTo(controlX, controlY, end.x, end.y);
     ctx.stroke();
   }
 
-  for (const node of nodes) {
-    const isHit = hits.has(node.id);
-    const isSelected = selected === node.id;
-    const radius = radiusFor(node);
-    const color = isSelected
-      ? "#dff7e8"
-      : isHit
-        ? "#7fd6a8"
-        : "#7aa8c4";
-
-    if (isHit || isSelected) {
-      const pulse = 0.5 + Math.sin(now / 380) * 0.25;
+  for (const node of neuralNodes) {
+    const pos = neuralPoint(node);
+    const isHit = isNodeHit(node);
+    const color = isHit ? "#7fd6a8" : clusterColor(node.cluster);
+    const radius = node.radius;
+    if (isHit) {
       ctx.beginPath();
-      ctx.arc(node.x, node.y, radius + 7 + pulse * 4, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(127, 214, 168, ${0.025 + pulse * 0.03})`;
+      ctx.arc(pos.x, pos.y, radius + 8 + pulse * 4, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(127, 214, 168, ${0.03 + pulse * 0.03})`;
       ctx.fill();
     }
-
+    ctx.globalAlpha = !active ? 0.9 : isHit ? 1 : 0.2;
     ctx.beginPath();
-    ctx.arc(node.x, node.y, radius, 0, Math.PI * 2);
-    ctx.fillStyle = color;
-    ctx.shadowColor = isHit
-      ? "rgba(127, 214, 168, 0.45)"
-      : isSelected
-        ? "rgba(223, 247, 232, 0.4)"
-        : "rgba(122, 168, 196, 0.28)";
-    ctx.shadowBlur = isHit || isSelected ? 12 : 6;
+    ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
+    ctx.fillStyle = node.kind === "cluster" ? "rgba(8, 13, 22, 0.94)" : color;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = node.kind === "cluster" ? 1.6 : 0;
+    ctx.shadowColor = isHit ? "rgba(127, 214, 168, 0.45)" : "transparent";
+    ctx.shadowBlur = isHit ? 12 : 0;
     ctx.fill();
+    if (node.kind === "cluster") ctx.stroke();
     ctx.shadowBlur = 0;
-
     ctx.beginPath();
-    ctx.arc(node.x, node.y, Math.max(2.5, radius * 0.32), 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(5, 7, 12, 0.72)";
+    ctx.arc(pos.x, pos.y, Math.max(2, radius * 0.26), 0, Math.PI * 2);
+    ctx.fillStyle = node.kind === "cluster" ? color : "rgba(5, 7, 12, 0.7)";
     ctx.fill();
 
-    ctx.fillStyle = isHit ? "#c9f0dc" : "rgba(196, 214, 231, 0.72)";
-    ctx.font = "10px ui-monospace, monospace";
-    ctx.textAlign = "center";
-    ctx.fillText(node.label, node.x, node.y + radius + 15);
+    if (hoveredNeural?.id === node.id) {
+      ctx.strokeStyle = "rgba(223, 247, 232, 0.9)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, radius + 4, 0, Math.PI * 2);
+      ctx.stroke();
+    }
   }
-
+  ctx.globalAlpha = 1;
   requestAnimationFrame(draw);
 }
 
-canvas.addEventListener("click", (event) => {
+function nearestNeural(event: MouseEvent): NeuralNode | null {
   const rect = canvas.getBoundingClientRect();
-  const pos = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-  let best: LayoutNode | null = null;
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  let best: NeuralNode | null = null;
   let bestDistance = Infinity;
-  for (const node of nodes) {
-    const dx = node.x - pos.x;
-    const dy = node.y - pos.y;
-    const distance = Math.sqrt(dx * dx + dy * dy);
-    if (distance < radiusFor(node) + 8 && distance < bestDistance) {
+  for (const node of neuralNodes) {
+    const pos = neuralPoint(node);
+    const distance = Math.hypot(pos.x - x, pos.y - y);
+    if (distance < node.radius + 9 && distance < bestDistance) {
       best = node;
       bestDistance = distance;
     }
   }
-  if (best) openConversation(best.id);
+  return best;
+}
+
+canvas.addEventListener("mousemove", (event) => {
+  const node = nearestNeural(event);
+  hoveredNeural = node;
+  if (!node) {
+    tip.classList.remove("show");
+    return;
+  }
+  const rect = canvas.getBoundingClientRect();
+  tip.innerHTML = "";
+  const title = document.createElement("div");
+  title.style.color = node.kind === "cluster" ? clusterColor(node.cluster) : "#7fd6a8";
+  title.textContent = `${node.label}${node.kind === "cluster" ? " · topic hub" : ""}`;
+  const body = document.createElement("div");
+  body.textContent = node.summary;
+  tip.append(title, body);
+  tip.style.left = `${Math.min(event.clientX - rect.left + 14, width - 274)}px`;
+  tip.style.top = `${Math.min(event.clientY - rect.top + 14, height - 120)}px`;
+  tip.classList.add("show");
 });
 
-async function loadGraph() {
+canvas.addEventListener("mouseleave", () => {
+  hoveredNeural = null;
+  tip.classList.remove("show");
+});
+
+canvas.addEventListener("click", (event) => {
+  const node = nearestNeural(event);
+  if (!node) return;
+  if (node.kind === "session") {
+    openConversation(node.id);
+    hitSessions = new Set([node.id]);
+    return;
+  }
+  hitSessions = new Set(
+    neuralData.nodes
+      .filter((session) => session.cluster === node.cluster)
+      .map((session) => session.id),
+  );
+});
+
+async function loadData() {
   try {
-    const response = await fetch("/api/graph");
-    if (!response.ok) throw new Error(`graph ${response.status}`);
-    const graph = await response.json();
-    layoutGraph(graph.nodes ?? [], graph.links ?? []);
-    requestAnimationFrame(draw);
+    const response = await fetch("/api/neural");
+    if (!response.ok) throw new Error(`neural ${response.status}`);
+    neuralData = await response.json();
+    buildNeural();
+    resize();
+    renderLegend();
+    graphCount.textContent = `${neuralData.nodes.length} neurons / ${neuralData.clusters.length} hubs`;
+    draw();
   } catch (error) {
-    graphCount.textContent = `graph unavailable: ${String(error)}`;
+    graphCount.textContent = `neural view unavailable: ${String(error)}`;
   }
 }
 
@@ -305,26 +437,18 @@ function renderSources(container: HTMLElement, results: Hit[]) {
       </div>
       <div class="source-text"></div>
     `;
-    (source.querySelector(".source-text") as HTMLElement).textContent =
-      hit.snippet;
+    (source.querySelector(".source-text") as HTMLElement).textContent = hit.snippet;
     source.addEventListener("click", () => openConversation(hit.id));
     list.appendChild(source);
   }
   container.appendChild(list);
 }
 
-type AnswerPayload = {
-  answer: string;
-  sources: Hit[];
-  sessions: string[];
-};
-
 function renderAnswer(wrapper: HTMLDivElement, payload: AnswerPayload) {
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   bubble.textContent = payload.answer;
   wrapper.appendChild(bubble);
-
   if (!payload.sources.length) return;
   const details = document.createElement("details");
   details.className = "source-details";
@@ -346,21 +470,16 @@ async function submitQuery(event: Event) {
   bubble.className = "bubble";
   bubble.textContent = "searching…";
   responseBox.appendChild(bubble);
-
   try {
     const response = await fetch("/api/ask", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        query,
-        limit: 8,
-        exact: exactToggle.checked,
-      }),
+      body: JSON.stringify({ query, limit: 8, exact: exactToggle.checked }),
     });
     if (!response.ok) throw new Error(`ask ${response.status}`);
     const payload: AnswerPayload = await response.json();
     responseBox.innerHTML = "";
-    hits = new Set(payload.sessions);
+    hitSessions = new Set(payload.sessions);
     renderAnswer(responseBox, payload);
     messages.scrollTop = messages.scrollHeight;
   } catch (error) {
@@ -377,7 +496,6 @@ form.addEventListener("submit", submitQuery);
 function closeDrawer() {
   drawer.classList.remove("open");
   drawer.setAttribute("aria-hidden", "true");
-  selected = null;
 }
 
 $("#drawer-close").addEventListener("click", closeDrawer);
@@ -386,7 +504,6 @@ window.addEventListener("keydown", (event) => {
 });
 
 async function openConversation(sessionId: string) {
-  selected = sessionId;
   drawer.classList.add("open");
   drawer.setAttribute("aria-hidden", "false");
   drawerBody.innerHTML = `<p class="empty">loading conversation…</p>`;
@@ -421,17 +538,9 @@ async function openConversation(sessionId: string) {
 }
 
 window.addEventListener("resize", () => {
-  const oldWidth = width || 1;
-  const oldHeight = height || 1;
   resize();
-  const sx = width / oldWidth;
-  const sy = height / oldHeight;
-  for (const node of nodes) {
-    node.x *= sx;
-    node.y *= sy;
-  }
 });
 
 checkHealth();
-loadGraph();
+loadData();
 setInterval(checkHealth, 15000);

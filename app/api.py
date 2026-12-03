@@ -102,7 +102,7 @@ def compose_answer(
     others = len(sessions) - 1
     tail = (
         f" I also found related moments in {others} other conversation"
-        f"{'s' if others != 1 else ''}; the graph highlights them."
+        f"{'s' if others != 1 else ''}; the neural map highlights them."
         if others > 0
         else ""
     )
@@ -163,9 +163,9 @@ class SearchService:
             "sessions": sorted({str(row["id"]) for row in rows}),
         }
 
-    def graph(self) -> dict[str, Any]:
+    def neural(self) -> dict[str, Any]:
         with self.lock:
-            return self.index.graph()
+            return self.index.neural()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -203,8 +203,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path in {"/health", "/api/health"}:
                 self._send(200, self.service.health())
-            elif path == "/api/graph":
-                self._send(200, self.service.graph())
+            elif path == "/api/neural":
+                self._send(200, self.service.neural())
             elif path.startswith("/api/conversation/"):
                 session_id = unquote(path.rsplit("/", 1)[-1])
                 row = knowledge_base.get(
@@ -225,9 +225,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         try:
-            if path == "/api/search":
-                self._send(200, self.service.search(self._body()))
-            elif path == "/api/ask":
+            if path == "/api/ask":
                 self._send(200, self.service.answer(self._body()))
             else:
                 self._send(404, {"error": "not found", "path": path})
