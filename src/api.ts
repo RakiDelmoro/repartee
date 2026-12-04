@@ -2,7 +2,11 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { config } from "./config.ts";
-import { EmbeddingClient } from "./inference.ts";
+import {
+  answerBlocks,
+  EmbeddingClient,
+  type Answerer,
+} from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
 import { Index } from "./search.ts";
@@ -112,20 +116,31 @@ function boolField(payload: Record<string, unknown>, key: string): boolean {
   return value === true || value === "true" || value === 1;
 }
 
+export interface AskResult {
+  answer: string;
+  sources: SearchHit[];
+  sessions: string[];
+  /** How the answer was produced: the model, the template, or nothing. */
+  mode: "llm" | "template";
+}
+
 export class SearchService {
   readonly index: Index;
   readonly embedder: EmbeddingClient | null;
   readonly knowledgeBaseDir: string;
+  readonly answerer: Answerer | null;
   private activeEmbedder: EmbeddingClient | null = null;
 
   constructor(options: {
     indexPath: string;
     knowledgeBaseDir: string;
     embedder: EmbeddingClient | null;
+    answerer?: Answerer | null;
   }) {
     this.index = new Index(options.indexPath);
     this.knowledgeBaseDir = options.knowledgeBaseDir;
     this.embedder = options.embedder;
+    this.answerer = options.answerer ?? null;
   }
 
   async initialize(): Promise<void> {
@@ -150,6 +165,7 @@ export class SearchService {
       index: this.index.path,
       semantic: this.activeEmbedder !== null,
       model: this.activeEmbedder?.name ?? null,
+      answer: this.answerer !== null && config.answerEnabled,
     };
   }
 
@@ -167,16 +183,43 @@ export class SearchService {
     });
   }
 
-  async answer(
-    payload: Record<string, unknown>,
-  ): Promise<{ answer: string; sources: SearchHit[]; sessions: string[] }> {
-    const rows = await this.search(payload);
+  async answer(payload: Record<string, unknown>): Promise<AskResult> {
+    const query = stringField(payload, "query").trim();
     const exact = boolField(payload, "exact");
-    return {
-      answer: composeAnswer(stringField(payload, "query"), rows, exact),
-      sources: rows,
-      sessions: [...new Set(rows.map((row) => row.id))].sort(),
-    };
+    const rows = await this.search(payload);
+    const sessions = [...new Set(rows.map((row) => row.id))].sort();
+    const fallback = () =>
+      composeAnswer(query, rows, exact);
+
+    if (!rows.length || !this.answerer) {
+      return { answer: fallback(), sources: rows, sessions, mode: "template" };
+    }
+    // Exact search is a lookup, not a question: the template already quotes the
+    // matched phrase verbatim, which is the point of that mode.
+    if (exact || !config.answerEnabled) {
+      return { answer: fallback(), sources: rows, sessions, mode: "template" };
+    }
+    const blocks = answerBlocks(rows);
+    if (!blocks.length) {
+      return { answer: fallback(), sources: rows, sessions, mode: "template" };
+    }
+    try {
+      const answer = (await this.answerer.ask(query, blocks)).trim();
+      if (!answer) {
+        return { answer: fallback(), sources: rows, sessions, mode: "template" };
+      }
+      return {
+        answer,
+        // Only the excerpts that fit the prompt were numbered, so [n] in the
+        // answer indexes this list.
+        sources: blocks.map((block) => block.hit),
+        sessions,
+        mode: "llm",
+      };
+    } catch (error) {
+      log.warn("answer generation failed; using template answer", error);
+      return { answer: fallback(), sources: rows, sessions, mode: "template" };
+    }
   }
 
   async neural(

@@ -314,6 +314,34 @@ h1 {
   letter-spacing: -0.02em;
 }
 
+.chat-tools {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.clear-chat {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 5px 10px;
+  font-family: ui-monospace, monospace;
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+
+.clear-chat:hover {
+  color: var(--text);
+  border-color: rgba(255, 143, 171, 0.45);
+}
+
+.clear-chat.hidden {
+  display: none;
+}
+
 .toggle {
   display: flex;
   align-items: center;
@@ -342,6 +370,10 @@ h1 {
   color: var(--muted);
   font-size: 14px;
   line-height: 1.6;
+}
+
+.messages.has-turns .intro {
+  display: none;
 }
 
 .intro p {
@@ -387,6 +419,16 @@ h1 {
 .message.user .bubble {
   background: rgba(85, 231, 255, 0.1);
   border-color: rgba(85, 231, 255, 0.35);
+}
+
+.answer-note {
+  padding: 7px 10px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+  border-left: 2px solid rgba(242, 196, 109, 0.55);
+  background: rgba(242, 196, 109, 0.06);
+  border-radius: 0 6px 6px 0;
 }
 
 .sources {

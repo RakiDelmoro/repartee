@@ -43,6 +43,12 @@ export const config = {
   summaryMaxTokens: 900,
   inferenceTimeoutMs: numberEnv("REPARTEE_INFERENCE_TIMEOUT_MS", 600_000),
 
+  /** Written answers for /api/ask; falls back to a template when disabled. */
+  answerEnabled: boolEnv("REPARTEE_ANSWER", true),
+  answerMaxTokens: numberEnv("REPARTEE_ANSWER_MAX_TOKENS", 512),
+  answerContextChars: numberEnv("REPARTEE_ANSWER_CONTEXT_CHARS", 6_000),
+  answerTimeoutMs: numberEnv("REPARTEE_ANSWER_TIMEOUT_MS", 60_000),
+
   /** OpenAI-compatible embeddings server (Granite ModernBERT). */
   embeddingsUrl: env("REPARTEE_EMBEDDINGS_URL", "http://127.0.0.1:8081/v1"),
   embeddingsModel: env(

@@ -84,14 +84,23 @@ async function serve(args: string[]): Promise<void> {
     index: { type: "string" },
     "knowledge-base": { type: "string" },
     "lexical-only": { type: "boolean" },
+    "template-only": { type: "boolean" },
   });
   const root = resolve(text(parsed.values["knowledge-base"], config.knowledgeBaseDir));
   const indexPath = resolve(text(parsed.values.index, config.indexPath));
   const embedder = flag(parsed.values["lexical-only"]) ? null : new EmbeddingClient();
+  const answerer = flag(parsed.values["template-only"]) ? null : new InferenceClient();
+  if (answerer && !(await answerer.health())) {
+    log.warn(
+      `no language model at ${answerer.url}; answers will be quote-only. ` +
+        "Run `bun run dev:web` to start inference, worker, and UI together.",
+    );
+  }
   const service = new SearchService({
     indexPath,
     knowledgeBaseDir: root,
     embedder,
+    answerer,
   });
   await service.initialize();
   startServer(service);

@@ -12,7 +12,13 @@ import {
   reciprocalRankFusion,
   type EmbeddingSource,
 } from "../src/search.ts";
-import { composeAnswer } from "../src/api.ts";
+import { composeAnswer, SearchService } from "../src/api.ts";
+import {
+  answerBlocks,
+  formatAnswerBlocks,
+  type AnswerBlock,
+  type Answerer,
+} from "../src/inference.ts";
 import type { Entry, SearchHit } from "../src/types.ts";
 
 const roots: string[] = [];
@@ -296,5 +302,155 @@ describe("answer composition", () => {
     const answer = composeAnswer("PHP 6,000", rows, true);
     expect(answer).toContain("PHP 6,000");
     expect(answer.startsWith("I found the exact term")).toBe(true);
+  });
+});
+
+describe("answer blocks", () => {
+  function hit(overrides: Partial<SearchHit> = {}): SearchHit {
+    return {
+      id: "s1",
+      path: null,
+      device: null,
+      started_at: "2026-11-28T07:11:47",
+      duration_s: 10,
+      kind: "transcript",
+      seq: 0,
+      segment_id: 1,
+      start_s: null,
+      end_s: null,
+      snippet: "",
+      text: "We anchored the strap to the I-beam.",
+      score: 1,
+      matched_by: "lexical",
+      ...overrides,
+    };
+  }
+
+  test("numbers excerpts in rank order and labels them", () => {
+    const blocks = answerBlocks([
+      hit({ id: "a" }),
+      hit({ id: "b", kind: "summary", started_at: null }),
+    ]);
+    expect(blocks.map((block) => block.hit.id)).toEqual(["a", "b"]);
+    const rendered = formatAnswerBlocks(blocks);
+    expect(rendered.startsWith("[1] 2026-11-28 07:11 · transcript")).toBe(true);
+    expect(rendered).toContain("[2] summary");
+  });
+
+  test("truncates the last excerpt instead of dropping it", () => {
+    const blocks = answerBlocks(
+      [
+        hit({ id: "a", text: "short" }),
+        hit({ id: "b", text: "word ".repeat(400) }),
+      ],
+      120,
+    );
+    expect(blocks.length).toBe(2);
+    expect(blocks[1]!.text.length).toBeLessThan(100);
+    expect(blocks[1]!.text.endsWith("word")).toBe(true);
+    expect(formatAnswerBlocks(blocks).length).toBeLessThanOrEqual(140);
+  });
+
+  test("keeps citations contiguous when an excerpt is empty", () => {
+    const blocks = answerBlocks([hit({ id: "a", text: "   " }), hit({ id: "b" })]);
+    expect(blocks.map((block) => block.hit.id)).toEqual(["b"]);
+    expect(formatAnswerBlocks(blocks).startsWith("[1] ")).toBe(true);
+  });
+});
+
+describe("ask with a language model", () => {
+  class FakeAnswerer implements Answerer {
+    calls: Array<{ question: string; blocks: AnswerBlock[] }> = [];
+
+    constructor(private readonly behaviour: () => Promise<string>) {}
+
+    async ask(question: string, blocks: AnswerBlock[]): Promise<string> {
+      this.calls.push({ question, blocks });
+      return this.behaviour();
+    }
+  }
+
+  async function service(answerer: Answerer | null): Promise<SearchService> {
+    const root = join(tempRoot(), "knowledge-base");
+    knowledgeBase.write(
+      root,
+      entry("anchor-session", {
+        summary: "We discussed anchoring the strap to the I-beam.",
+        transcript:
+          "We discussed anchoring the strap to the I-beam with a washer.",
+      }),
+    );
+    const built = new SearchService({
+      indexPath: join(tempRoot(), "kb.sqlite"),
+      knowledgeBaseDir: root,
+      embedder: null,
+      answerer,
+    });
+    await built.initialize();
+    return built;
+  }
+
+  test("answers with the model and cites the excerpts it was given", async () => {
+    const answerer = new FakeAnswerer(async () => "You used a washer [1].");
+    const result = await (await service(answerer)).answer({
+      query: "how did we anchor the strap?",
+      limit: 5,
+    });
+
+    expect(result.mode).toBe("llm");
+    expect(result.answer).toBe("You used a washer [1].");
+    expect(answerer.calls).toHaveLength(1);
+    expect(answerer.calls[0]!.question).toBe("how did we anchor the strap?");
+    expect(answerer.calls[0]!.blocks.length).toBeGreaterThan(0);
+    // sources are exactly the numbered blocks, so [n] resolves in the UI
+    expect(result.sources).toEqual(
+      answerer.calls[0]!.blocks.map((block) => block.hit),
+    );
+    expect(result.sessions).toEqual(["anchor-session"]);
+  });
+
+  test("falls back to the template when the model fails", async () => {
+    const answerer = new FakeAnswerer(async () => {
+      throw new Error("llama-server down");
+    });
+    const result = await (await service(answerer)).answer({
+      query: "how did we anchor the strap?",
+    });
+
+    expect(result.mode).toBe("template");
+    expect(result.answer).toBe(
+      composeAnswer("how did we anchor the strap?", result.sources),
+    );
+  });
+
+  test("falls back to the template when the model returns nothing", async () => {
+    const answerer = new FakeAnswerer(async () => "   ");
+    const result = await (await service(answerer)).answer({
+      query: "how did we anchor the strap?",
+    });
+
+    expect(result.mode).toBe("template");
+    expect(result.answer).toContain("strongest match");
+  });
+
+  test("exact mode still quotes instead of asking the model", async () => {
+    const answerer = new FakeAnswerer(async () => "should not be used");
+    const result = await (await service(answerer)).answer({
+      query: "washer",
+      exact: true,
+    });
+
+    expect(result.mode).toBe("template");
+    expect(answerer.calls).toHaveLength(0);
+    expect(result.answer.startsWith("I found the exact term")).toBe(true);
+  });
+
+  test("without an answerer the service still answers from the template", async () => {
+    const result = await (await service(null)).answer({
+      query: "how did we anchor the strap?",
+    });
+
+    expect(result.mode).toBe("template");
+    expect(result.sources.length).toBeGreaterThan(0);
   });
 });

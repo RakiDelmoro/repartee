@@ -37,7 +37,7 @@
           <div id="neural-legend" class="neural-legend"></div>
           <div id="neural-tip" class="neural-tip"></div>
           <div class="graph-hud">
-            <span id="graph-hint">click to highlight · double-click to open · × to clear</span>
+            <span id="graph-hint">click node to focus · click empty space or Esc to clear · double-click to open</span>
             <span class="hint">soft green = query match</span>
           </div>
         </section>
@@ -48,10 +48,15 @@
               <div class="eyebrow">ASK YOUR ARCHIVE</div>
               <h1>What did we decide?</h1>
             </div>
-            <label class="toggle">
-              <input id="exact" type="checkbox" />
-              <span>exact words</span>
-            </label>
+            <div class="chat-tools">
+              <label class="toggle">
+                <input id="exact" type="checkbox" />
+                <span>exact words</span>
+              </label>
+              <button id="clear-chat" class="clear-chat hidden" type="button">
+                clear chat
+              </button>
+            </div>
           </div>
 
           <div id="messages" class="messages">

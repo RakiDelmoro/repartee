@@ -118,6 +118,8 @@ services:
     depends_on:
       granite:
         condition: service_healthy
+      omni:
+        condition: service_healthy
     ports:
       - "3000:3000"
     environment:

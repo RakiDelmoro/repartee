@@ -52,7 +52,15 @@ type AnswerPayload = {
   answer: string;
   sources: Hit[];
   sessions: string[];
+  mode?: "llm" | "template";
 };
+
+type Turn =
+  | { role: "user"; text: string }
+  | { role: "assistant"; payload: AnswerPayload };
+
+const CHAT_STORAGE_KEY = "repartee.chat.v1";
+const MAX_TURNS = 40;
 
 const CLUSTER_COLORS = [
   "#7aa8c4",
@@ -80,6 +88,7 @@ const endDateInput = $<HTMLInputElement>("#end-date");
 const applyRange = $<HTMLButtonElement>("#apply-range");
 const clearRange = $<HTMLButtonElement>("#clear-range");
 const clearFocus = $<HTMLButtonElement>("#clear-focus");
+const clearChat = $<HTMLButtonElement>("#clear-chat");
 const legend = $<HTMLDivElement>("#neural-legend");
 const tip = $<HTMLDivElement>("#neural-tip");
 const drawer = $<HTMLElement>("#drawer");
@@ -90,6 +99,7 @@ let neuralNodes: NeuralNode[] = [];
 let neuralLinks: GraphLink[] = [];
 let hitSessions = new Set<string>();
 let manualHits: Set<string> | null = null;
+let turns: Turn[] = [];
 let activeRange: { start: string | null; end: string | null } = {
   start: null,
   end: null,
@@ -393,9 +403,22 @@ function sameSet(left: Set<string> | null, right: Set<string>): boolean {
   return true;
 }
 
+function syncFocusUi() {
+  const active = manualHits !== null || hitSessions.size > 0;
+  clearFocus.classList.toggle("hidden", !active);
+  clearFocus.textContent = manualHits ? "× clear focus" : "× clear matches";
+}
+
 function setManualHits(next: Set<string> | null) {
   manualHits = next;
-  clearFocus.classList.toggle("hidden", !manualHits);
+  syncFocusUi();
+}
+
+/** Drops the query-match highlight and any manual node focus. */
+function clearHighlights() {
+  manualHits = null;
+  hitSessions = new Set();
+  syncFocusUi();
 }
 
 function toggleNodeFocus(node: NeuralNode) {
@@ -414,7 +437,14 @@ function toggleNodeFocus(node: NeuralNode) {
 
 canvas.addEventListener("click", (event) => {
   const node = nearestNeural(event);
-  if (!node) return;
+  if (!node) {
+    if (clickTimer) {
+      clearTimeout(clickTimer);
+      clickTimer = null;
+    }
+    clearHighlights();
+    return;
+  }
   if (clickTimer) {
     clearTimeout(clickTimer);
     clickTimer = null;
@@ -435,7 +465,7 @@ canvas.addEventListener("dblclick", (event) => {
   if (node?.kind === "session") openConversation(node.id);
 });
 
-clearFocus.addEventListener("click", () => setManualHits(null));
+clearFocus.addEventListener("click", clearHighlights);
 
 function updateGraphCount() {
   const range = activeRange.start
@@ -529,13 +559,13 @@ function addMessage(role: "user" | "assistant", text?: string): HTMLDivElement {
 function renderSources(container: HTMLElement, results: Hit[]) {
   const list = document.createElement("div");
   list.className = "sources";
-  for (const hit of results.slice(0, 8)) {
+  for (const [index, hit] of results.slice(0, 8).entries()) {
     const source = document.createElement("button");
     source.className = "source";
     source.type = "button";
     source.innerHTML = `
       <div class="source-top">
-        <span>${fmtDate(hit.started_at)} · ${hit.kind}</span>
+        <span>[${index + 1}] ${fmtDate(hit.started_at)} · ${hit.kind}</span>
         <span>${hit.matched_by}</span>
       </div>
       <div class="source-text"></div>
@@ -552,14 +582,125 @@ function renderAnswer(wrapper: HTMLDivElement, payload: AnswerPayload) {
   bubble.className = "bubble";
   bubble.textContent = payload.answer;
   wrapper.appendChild(bubble);
+  // Outside the collapsed <details>: a quote-only answer looks like a real one,
+  // so the reason has to be visible without expanding anything.
+  if (payload.mode === "template") {
+    const note = document.createElement("div");
+    note.className = "answer-note";
+    note.textContent =
+      "Quote-only answer: the language model was unavailable. " +
+      "Start it with `bun run dev:web` for written answers.";
+    wrapper.appendChild(note);
+  }
   if (!payload.sources.length) return;
   const details = document.createElement("details");
   details.className = "source-details";
   const summary = document.createElement("summary");
-  summary.textContent = `${payload.sources.length} source${payload.sources.length === 1 ? "" : "s"}`;
+  const count = payload.sources.length;
+  summary.textContent = `${count} source${count === 1 ? "" : "s"}`;
   details.appendChild(summary);
   renderSources(details, payload.sources);
   wrapper.appendChild(details);
+}
+
+function isTurn(value: unknown): value is Turn {
+  if (typeof value !== "object" || value === null) return false;
+  const turn = value as { role?: unknown; text?: unknown; payload?: unknown };
+  if (turn.role === "user") return typeof turn.text === "string";
+  if (turn.role === "assistant") {
+    const payload = turn.payload as AnswerPayload | undefined;
+    return (
+      typeof payload === "object" &&
+      payload !== null &&
+      typeof payload.answer === "string" &&
+      Array.isArray(payload.sources) &&
+      Array.isArray(payload.sessions)
+    );
+  }
+  return false;
+}
+
+function loadTurns(): Turn[] {
+  try {
+    const raw = localStorage.getItem(CHAT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isTurn).slice(-MAX_TURNS);
+  } catch {
+    return [];
+  }
+}
+
+/** Drops the fields the UI never reads, so 40 turns stay well inside storage. */
+function slimTurn(turn: Turn): Turn {
+  if (turn.role === "user") return turn;
+  return {
+    role: "assistant",
+    payload: {
+      ...turn.payload,
+      sources: turn.payload.sources.map(
+        ({ id, kind, snippet, started_at, matched_by }) => ({
+          id,
+          kind,
+          snippet,
+          started_at,
+          matched_by,
+        }),
+      ),
+    },
+  };
+}
+
+function saveTurns() {
+  try {
+    localStorage.setItem(
+      CHAT_STORAGE_KEY,
+      JSON.stringify(turns.slice(-MAX_TURNS).map(slimTurn)),
+    );
+  } catch {
+    // Storage blocked or full: the chat still works, it just will not survive a reload.
+  }
+}
+
+function appendTurn(turn: Turn) {
+  if (turn.role === "user") {
+    addMessage("user", turn.text);
+    return;
+  }
+  renderAnswer(addMessage("assistant"), turn.payload);
+}
+
+function resetMessages() {
+  for (const node of [...messages.querySelectorAll(".message")]) node.remove();
+}
+
+function syncChatChrome() {
+  messages.classList.toggle("has-turns", turns.length > 0);
+  clearChat.classList.toggle("hidden", turns.length === 0);
+}
+
+function syncChatUi() {
+  syncChatChrome();
+  let last: Extract<Turn, { role: "assistant" }> | undefined;
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const turn = turns[i]!;
+    if (turn.role === "assistant") {
+      last = turn;
+      break;
+    }
+  }
+  hitSessions = new Set(last?.payload.sessions ?? []);
+  manualHits = null;
+  syncFocusUi();
+}
+
+function clearChatHistory() {
+  turns = [];
+  saveTurns();
+  resetMessages();
+  syncChatUi();
+  queryInput.focus();
 }
 
 async function submitQuery(event: Event) {
@@ -567,7 +708,12 @@ async function submitQuery(event: Event) {
   const query = queryInput.value.trim();
   if (!query) return;
   queryInput.value = "";
-  addMessage("user", query);
+  const userTurn: Turn = { role: "user", text: query };
+  turns.push(userTurn);
+  appendTurn(userTurn);
+  saveTurns();
+  syncChatChrome();
+  clearHighlights();
   const responseBox = addMessage("assistant");
   const bubble = document.createElement("div");
   bubble.className = "bubble";
@@ -587,10 +733,12 @@ async function submitQuery(event: Event) {
     });
     if (!response.ok) throw new Error(`ask ${response.status}`);
     const payload: AnswerPayload = await response.json();
+    const assistantTurn: Turn = { role: "assistant", payload };
+    turns.push(assistantTurn);
+    saveTurns();
     responseBox.innerHTML = "";
-    hitSessions = new Set(payload.sessions);
-    setManualHits(null);
     renderAnswer(responseBox, payload);
+    syncChatUi();
     messages.scrollTop = messages.scrollHeight;
   } catch (error) {
     responseBox.innerHTML = "";
@@ -602,6 +750,7 @@ async function submitQuery(event: Event) {
 }
 
 form.addEventListener("submit", submitQuery);
+clearChat.addEventListener("click", clearChatHistory);
 
 function closeDrawer() {
   drawer.classList.remove("open");
@@ -610,7 +759,12 @@ function closeDrawer() {
 
 $("#drawer-close").addEventListener("click", closeDrawer);
 window.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") closeDrawer();
+  if (event.key !== "Escape") return;
+  if (drawer.classList.contains("open")) {
+    closeDrawer();
+    return;
+  }
+  clearHighlights();
 });
 
 async function openConversation(sessionId: string) {
@@ -650,6 +804,11 @@ async function openConversation(sessionId: string) {
 window.addEventListener("resize", () => {
   resize();
 });
+
+turns = loadTurns();
+for (const turn of turns) appendTurn(turn);
+syncChatUi();
+messages.scrollTop = messages.scrollHeight;
 
 checkHealth();
 loadData();
