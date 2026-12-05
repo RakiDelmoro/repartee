@@ -10,6 +10,7 @@ import {
   ftsQuery,
   Index,
   reciprocalRankFusion,
+  topK,
   type EmbeddingSource,
 } from "../src/search.ts";
 import { composeAnswer, SearchService } from "../src/api.ts";
@@ -132,7 +133,7 @@ describe("chunking and lexical helpers", () => {
         char_end: 3,
         start_s: null,
         end_s: null,
-        embedding: new Uint8Array(),
+        semantic_score: 0.9,
       },
       {
         segment_id: 1,
@@ -144,7 +145,7 @@ describe("chunking and lexical helpers", () => {
         char_end: 3,
         start_s: null,
         end_s: null,
-        embedding: new Uint8Array(),
+        semantic_score: 0.8,
       },
     ];
     const fused = reciprocalRankFusion(lexical, semantic);
@@ -252,6 +253,129 @@ describe("hybrid index", () => {
     const removed = await index.build(root, { embedder });
     expect(removed.removed_sessions).toBe(1);
     expect(await index.search("holiday", { exact: true })).toEqual([]);
+  });
+
+  test("ingest indexes one new entry without walking the archive", async () => {
+    const root = join(tempRoot(), "knowledge-base");
+    const embedder = new FakeEmbedder();
+    knowledgeBase.write(
+      root,
+      entry("session-1", {
+        summary: "The rebar finder costs PHP 6,000.",
+        transcript: "We hit rebar in the slab.",
+      }),
+    );
+    const index = new Index(join(tempRoot(), "kb.sqlite"));
+    await index.build(root, { embedder });
+
+    const added = knowledgeBase.write(
+      root,
+      entry("session-2", {
+        startedAt: "2026-11-30T12:00:00",
+        summary: "Anchoring the strap to the I-beam.",
+        transcript: "We anchored the strap to the I-beam with a washer.",
+      }),
+    );
+    const stats = await index.ingest(added, { embedder });
+    expect(stats.session).toBe("session-2");
+    expect(stats.embedded_chunks).toBe(stats.chunks);
+
+    // A fresh Index maps the file again, so a server that never saw the append
+    // still finds the new conversation.
+    const reader = new Index(index.path);
+    const semantic = await reader.search("where did we discuss anchoring?", {
+      embedder,
+    });
+    expect(semantic[0]!.id).toBe("session-2");
+    expect(semantic[0]!.matched_by).toContain("semantic");
+    const scoped = await reader.search("rebar", {
+      exact: true,
+      startDate: "2026-11-30",
+      endDate: "2026-11-30",
+    });
+    expect(scoped).toEqual([]);
+  });
+
+  test("keeps the best scores when more chunks match than the limit", async () => {
+    const root = join(tempRoot(), "knowledge-base");
+    const embedder = new FakeEmbedder();
+    // 60 chunks that all embed identically: more than FTS_LIMIT (50), so the
+    // bounded shortlist has to drop some of them.
+    for (let i = 0; i < 6; i += 1) {
+      knowledgeBase.write(
+        root,
+        entry(`session-${i}`, {
+          summary: "",
+          transcript: "The car accident. ".repeat(400),
+        }),
+      );
+    }
+    const index = new Index(join(tempRoot(), "kb.sqlite"));
+    const stats = await index.build(root, { embedder });
+    expect(Number(stats.chunks)).toBeGreaterThan(50);
+
+    const hits = await index.search("car accident", { embedder, limit: 50 });
+    expect(hits).toHaveLength(50);
+    expect(new Set(hits.map((hit) => hit.id))).toEqual(
+      new Set([
+        "session-0",
+        "session-1",
+        "session-2",
+        "session-3",
+        "session-4",
+        "session-5",
+      ]),
+    );
+  });
+
+  test("topK keeps the highest scores in order", () => {
+    const scores = Float32Array.from([0.1, 0.9, 0.5, 0.7, 0.3]);
+    expect(topK(scores, 3, (index) => index * 10)).toEqual([
+      { index: 10, score: expect.any(Number) },
+      { index: 30, score: expect.any(Number) },
+      { index: 20, score: expect.any(Number) },
+    ]);
+    expect(topK(scores, 3, (index) => index).map((hit) => hit.index)).toEqual([
+      1, 3, 2,
+    ]);
+    expect(topK(scores, 0, (index) => index)).toEqual([]);
+    expect(topK(Float32Array.from([0.2, 0.2]), 5, (index) => index)).toHaveLength(2);
+  });
+
+  test("ingest refuses to seed an index that was never built", async () => {
+    const root = join(tempRoot(), "knowledge-base");
+    const embedder = new FakeEmbedder();
+    const path = knowledgeBase.write(
+      root,
+      entry("session-1", { summary: "Anchoring.", transcript: "We anchored." }),
+    );
+    const index = new Index(join(tempRoot(), "kb.sqlite"));
+    const stats = await index.ingest(path, { embedder });
+    expect(stats.skipped).toBe("missing index");
+    expect(index.exists()).toBe(false);
+  });
+
+  test("re-embeds when the vector file is lost", async () => {
+    const root = join(tempRoot(), "knowledge-base");
+    const embedder = new FakeEmbedder();
+    knowledgeBase.write(
+      root,
+      entry("session-1", {
+        summary: "Anchoring the strap to the I-beam.",
+        transcript: "We anchored the strap to the I-beam with a washer.",
+      }),
+    );
+    const index = new Index(join(tempRoot(), "kb.sqlite"));
+    await index.build(root, { embedder });
+    rmSync(`${index.path}.vectors.f32`);
+
+    const rebuilt = await index.build(root, { embedder });
+    expect(rebuilt.embedded_chunks).toBe(rebuilt.chunks);
+    const hits = await index.search("where did we discuss anchoring?", {
+      embedder,
+    });
+    expect(hits[0]!.id).toBe("session-1");
+    expect(hits[0]!.matched_by).toContain("semantic");
   });
 });
 

@@ -13,6 +13,7 @@ import {
   runWorker,
   type Transcriber,
 } from "./worker.ts";
+import type { EntryRow } from "./types.ts";
 
 const log = logger("cli");
 
@@ -62,6 +63,18 @@ async function worker(args: string[]): Promise<void> {
   const transcriber: Transcriber = inference;
   const index = new Index(config.indexPath);
   const embedder = new EmbeddingClient();
+  // Indexing one new conversation must not depend on the archive's size, so
+  // ingest that entry alone. `bun run index` stays the full repair path.
+  const onStored = async (entry: EntryRow): Promise<void> => {
+    try {
+      await index.ingest(entry.path, { embedder });
+    } catch (error) {
+      log.warn(`index update failed for ${entry.id}`, error);
+    }
+  };
+  if (!index.exists()) {
+    log.warn(`no search index at ${index.path}; run \`bun run index\` once`);
+  }
   await runWorker({
     root,
     recordings,
@@ -69,13 +82,7 @@ async function worker(args: string[]): Promise<void> {
     transcriber,
     once: flag(parsed.values.once),
     ready: () => inference.health(),
-    onStored: async () => {
-      try {
-        await index.build(root, { embedder });
-      } catch (error) {
-        log.warn("index update failed after storing an entry", error);
-      }
-    },
+    onStored,
   });
 }
 

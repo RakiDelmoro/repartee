@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  statSync,
+  truncateSync,
+  writeSync,
+} from "node:fs";
 import { dirname } from "node:path";
 import { Database } from "bun:sqlite";
 
@@ -16,11 +24,13 @@ import type {
 
 const log = logger("search");
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const CHUNKER_VERSION = 1;
 const CHUNK_CHARS = 800;
 const FTS_LIMIT = 50;
 const RRF_K = 60;
+/** Chunks embedded per request while backfilling, so memory stays bounded. */
+const EMBED_BATCH = 256;
 
 const ASR_FILLERS: Record<string, true> = {
   okay: true, yeah: true, yes: true, right: true, know: true, think: true,
@@ -82,7 +92,7 @@ interface SemanticRow {
   char_end: number;
   start_s: number | null;
   end_s: number | null;
-  embedding: Uint8Array;
+  semantic_score: number;
 }
 
 interface FusedRow extends Omit<LexicalRow, "bm"> {
@@ -272,23 +282,137 @@ export function reciprocalRankFusion(
     .sort((a, b) => b.score - a.score);
 }
 
-function vectorFromBlob(blob: Uint8Array): Float32Array {
-  return new Float32Array(
-    blob.buffer,
-    blob.byteOffset,
-    Math.floor(blob.byteLength / 4),
-  );
-}
-
-function blobFromVector(vector: Float32Array): Uint8Array {
-  return new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength);
-}
-
 function dot(left: Float32Array, right: Float32Array): number {
   const length = Math.min(left.length, right.length);
   let sum = 0;
   for (let i = 0; i < length; i += 1) sum += (left[i] ?? 0) * (right[i] ?? 0);
   return sum;
+}
+
+/**
+ * Keeps the `k` highest scores seen so far, highest first, and reports the
+ * caller's id for each. A full sort costs O(n log n); this scans once and only
+ * shifts the shortlist when a chunk beats the current worst.
+ */
+export function topK(
+  scores: ArrayLike<number>,
+  k: number,
+  map: (index: number) => number,
+): Array<{ index: number; score: number }> {
+  const best: Array<{ index: number; score: number }> = [];
+  if (k <= 0) return best;
+  let floor = -Infinity;
+  for (let i = 0; i < scores.length; i += 1) {
+    const score = scores[i]!;
+    if (best.length === k && score <= floor) continue;
+    let at = best.length;
+    while (at > 0 && best[at - 1]!.score < score) at -= 1;
+    best.splice(at, 0, { index: map(i), score });
+    if (best.length > k) best.pop();
+    floor = best.length === k ? best[k - 1]!.score : -Infinity;
+  }
+  return best;
+}
+
+/**
+ * Vectors live in one flat little-endian float32 file, `dim` values per slot,
+ * addressed by `vectors.slot`. Readers mmap it, so a query touches the bytes
+ * in place instead of allocating a copy per row the way a per-row BLOB does.
+ */
+class VectorStore {
+  readonly path: string;
+  private bytes: Uint8Array | null = null;
+  private view: Float32Array | null = null;
+  private mappedLength = -1;
+
+  constructor(path: string) {
+    this.path = path;
+  }
+
+  /** Bytes already appended, whether or not a reader has mapped them. */
+  size(): number {
+    try {
+      return statSync(this.path).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * The whole file as one typed array, or null when it is empty. Bun.mmap
+   * returns a zero-offset view, so it is always 4-byte aligned.
+   */
+  load(dim: number): Float32Array | null {
+    if (dim <= 0) return null;
+    const length = this.size();
+    if (length < 4) return null;
+    if (!this.view || length !== this.mappedLength) {
+      this.bytes = Bun.mmap(this.path);
+      this.mappedLength = this.bytes.byteLength;
+      this.view = new Float32Array(
+        this.bytes.buffer,
+        this.bytes.byteOffset,
+        Math.floor(this.mappedLength / 4),
+      );
+    }
+    return this.view;
+  }
+
+  /** One vector as a view into the mapped file; no copy. */
+  at(slot: number, dim: number): Float32Array {
+    const all = this.load(dim);
+    if (!all) throw new Error(`vector store ${this.path} is empty`);
+    return all.subarray(slot * dim, (slot + 1) * dim);
+  }
+
+  /** Append one vector at the next slot and return that slot. */
+  append(vector: Float32Array): number {
+    const bytes = new Uint8Array(
+      vector.buffer,
+      vector.byteOffset,
+      vector.byteLength,
+    );
+    const slot = Math.floor(this.size() / vector.byteLength);
+    this.write(bytes, slot * vector.byteLength);
+    return slot;
+  }
+
+  /** Drop any mapping and empty the file so the next append starts at slot 0. */
+  reset(): void {
+    this.bytes = null;
+    this.view = null;
+    this.mappedLength = -1;
+    if (existsSync(this.path)) truncateSync(this.path, 0);
+  }
+
+  private write(bytes: Uint8Array, offset: number): void {
+    const fd = openSync(this.path, existsSync(this.path) ? "r+" : "w+");
+    try {
+      writeSync(fd, bytes, 0, bytes.byteLength, offset);
+    } finally {
+      closeSync(fd);
+    }
+  }
+}
+
+/** Sessions whose `started_at` falls inside the inclusive date range. */
+function dateRange(
+  startDate: string | null | undefined,
+  endDate: string | null | undefined,
+  column: string,
+): { clause: string; params: string[] } {
+  const clauses: string[] = [];
+  const params: string[] = [];
+  // started_at is an ISO timestamp, so the bound is the end of that day.
+  if (startDate) {
+    clauses.push(`${column} >= ?`);
+    params.push(startDate.length === 10 ? `${startDate}T00:00:00` : startDate);
+  }
+  if (endDate) {
+    clauses.push(`${column} <= ?`);
+    params.push(endDate.length === 10 ? `${endDate}T23:59:59.999` : endDate);
+  }
+  return { clause: clauses.join(" AND "), params };
 }
 
 function kmeans(vectors: Float32Array[], k: number, iterations = 25): number[] {
@@ -347,9 +471,11 @@ export interface EmbeddingSource {
 
 export class Index {
   readonly path: string;
+  readonly vectors: VectorStore;
 
   constructor(path: string) {
     this.path = path;
+    this.vectors = new VectorStore(`${path}.vectors.f32`);
   }
 
   exists(): boolean {
@@ -379,6 +505,7 @@ export class Index {
         started_at TEXT,
         duration_s REAL
       );
+      CREATE INDEX IF NOT EXISTS sessions_started ON sessions(started_at);
       CREATE TABLE IF NOT EXISTS segments (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -388,12 +515,14 @@ export class Index {
         char_start INTEGER NOT NULL,
         char_end INTEGER NOT NULL,
         start_s REAL,
-        end_s REAL,
-        embedding BLOB,
-        dim INTEGER,
-        model TEXT
+        end_s REAL
       );
       CREATE INDEX IF NOT EXISTS segments_session ON segments(session_id);
+      CREATE TABLE IF NOT EXISTS vectors (
+        slot INTEGER PRIMARY KEY,
+        segment_id INTEGER NOT NULL UNIQUE
+          REFERENCES segments(id) ON DELETE CASCADE
+      );
       CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts
         USING fts5(text, tokenize = 'porter unicode61');
     `);
@@ -402,6 +531,7 @@ export class Index {
   private drop(db: Database): void {
     db.exec(`
       DROP TABLE IF EXISTS segments_fts;
+      DROP TABLE IF EXISTS vectors;
       DROP TABLE IF EXISTS segments;
       DROP TABLE IF EXISTS sessions;
       DROP TABLE IF EXISTS meta;
@@ -415,6 +545,17 @@ export class Index {
     return Object.fromEntries(rows.map((row) => [row.key, row.value]));
   }
 
+  private writeMeta(
+    db: Database,
+    values: Record<string, string>,
+  ): void {
+    const set = db.query(
+      `INSERT INTO meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    );
+    for (const [key, value] of Object.entries(values)) set.run(key, value);
+  }
+
   private deleteSession(db: Database, sessionId: string): void {
     const ids = db.query<{ id: number }, [string]>(
       "SELECT id FROM segments WHERE session_id = ?",
@@ -424,6 +565,45 @@ export class Index {
     }
     db.query("DELETE FROM segments WHERE session_id = ?").run(sessionId);
     db.query("DELETE FROM sessions WHERE id = ?").run(sessionId);
+  }
+
+  /** Replace one conversation's rows and chunks inside the caller's transaction. */
+  private storeSession(
+    db: Database,
+    path: string,
+    entry: Entry,
+  ): number[] {
+    this.deleteSession(db, entry.id);
+    db.query(
+      `INSERT INTO sessions (id, path, hash, device, started_at, duration_s)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      entry.id,
+      path,
+      contentHash(entry),
+      entry.device,
+      entry.startedAt,
+      entry.durationS,
+    );
+    return chunksForEntry(entry).map((chunk) => this.insertChunk(db, chunk));
+  }
+
+  /**
+   * True when the vector file still backs every row that names a slot. A file
+   * that was deleted, truncated, or left behind by an older schema fails here
+   * and the caller re-embeds instead of reading garbage.
+   */
+  private vectorsConsistent(db: Database, dim: number): boolean {
+    const row = db
+      .query<{ slot: number | null; rows: number }, []>(
+        "SELECT MAX(slot) AS slot, COUNT(*) AS rows FROM vectors",
+      )
+      .get();
+    const rows = row?.rows ?? 0;
+    if (!rows) return true;
+    if (!dim) return false;
+    const size = this.vectors.size();
+    return size >= ((row?.slot ?? 0) + 1) * dim * 4 && size % (dim * 4) === 0;
   }
 
   private insertChunk(db: Database, chunk: Chunk): number {
@@ -479,7 +659,12 @@ export class Index {
       if (rebuild) {
         this.drop(db);
         this.initSchema(db);
+        this.vectors.reset();
         meta = {};
+      } else if (!this.vectorsConsistent(db, Number(meta.embedding_dim ?? 0))) {
+        log.warn("vector store does not match the index; re-embedding all chunks");
+        db.transaction(() => db.query("DELETE FROM vectors").run()).immediate();
+        this.vectors.reset();
       }
 
       const entries = knowledgeBase.walk(root);
@@ -505,42 +690,18 @@ export class Index {
         }
 
         for (const { path, entry } of entries) {
-          const digest = contentHash(entry);
-          if (!rebuild && existing.get(entry.id) === digest) continue;
-          this.deleteSession(db, entry.id);
-          db.query(
-            `INSERT INTO sessions (id, path, hash, device, started_at, duration_s)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-          ).run(
-            entry.id,
-            path,
-            digest,
-            entry.device,
-            entry.startedAt,
-            entry.durationS,
-          );
-          for (const chunk of chunksForEntry(entry)) {
-            this.insertChunk(db, chunk);
-          }
+          if (!rebuild && existing.get(entry.id) === contentHash(entry)) continue;
+          this.storeSession(db, path, entry);
           updated += 1;
         }
-      })();
+      }).immediate();
 
       let embedded = 0;
+      let dim = Number(meta.embedding_dim ?? 0);
       if (embedder) {
-        const missing = db
-          .query<{ id: number; text: string }, []>(
-            "SELECT id, text FROM segments WHERE embedding IS NULL",
-          )
-          .all();
-        const vectors = await embedder.encode(missing.map((row) => row.text));
-        for (let i = 0; i < missing.length; i += 1) {
-          const vector = vectors[i]!;
-          db.query(
-            "UPDATE segments SET embedding = ?, dim = ?, model = ? WHERE id = ?",
-          ).run(blobFromVector(vector), vector.length, embedder.name, missing[i]!.id);
-        }
-        embedded = missing.length;
+        const filled = await this.embedMissing(db, embedder, dim);
+        embedded = filled.embedded;
+        dim = filled.dim;
       }
 
       const sessions = db
@@ -550,22 +711,15 @@ export class Index {
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM segments")
         .get()!.count;
 
-      const nextMeta: Record<string, string> = {
+      this.writeMeta(db, {
         schema: String(SCHEMA_VERSION),
         chunker: String(CHUNKER_VERSION),
         embedding_model: embedder?.name ?? meta.embedding_model ?? "",
-        embedding_dim:
-          embedder?.dim ? String(embedder.dim) : meta.embedding_dim ?? "",
+        embedding_dim: dim ? String(dim) : meta.embedding_dim ?? "",
         built_at: new Date().toISOString(),
         sessions: String(sessions),
         chunks: String(chunks),
-      };
-      for (const [key, value] of Object.entries(nextMeta)) {
-        db.query(
-          `INSERT INTO meta (key, value) VALUES (?, ?)
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-        ).run(key, value);
-      }
+      });
 
       return {
         index: this.path,
@@ -581,12 +735,140 @@ export class Index {
     }
   }
 
+  /**
+   * Index one conversation that is already on disk: chunk it, embed the chunks,
+   * append their vectors. Reads a single Markdown file instead of walking the
+   * archive, so the cost does not grow with the size of the knowledge base.
+   */
+  async ingest(
+    path: string,
+    options: { embedder?: EmbeddingSource | null } = {},
+  ): Promise<Record<string, unknown>> {
+    const started = performance.now();
+    const embedder = options.embedder ?? null;
+    // Ingesting into an index that was never built would leave every earlier
+    // conversation unsearchable while looking healthy, so refuse instead.
+    if (!this.exists()) {
+      log.warn(`no search index at ${this.path}; run \`bun run index\` first`);
+      return { index: this.path, skipped: "missing index" };
+    }
+    const entry = knowledgeBase.read(path);
+    const db = this.connect();
+    try {
+      this.initSchema(db);
+      const meta = this.meta(db);
+      if (
+        (meta.schema && meta.schema !== String(SCHEMA_VERSION)) ||
+        (meta.chunker && meta.chunker !== String(CHUNKER_VERSION))
+      ) {
+        log.warn("index is stale; run `bun run index` to rebuild before ingesting");
+        return { index: this.path, skipped: "stale index" };
+      }
+
+      let dim = Number(meta.embedding_dim ?? 0);
+      if (embedder && meta.embedding_model && meta.embedding_model !== embedder.name) {
+        log.warn(
+          `embedding model changed to ${embedder.name}; dropping stale vectors, ` +
+            "run `bun run index` to re-embed every conversation",
+        );
+        db.transaction(() => db.query("DELETE FROM vectors").run()).immediate();
+        this.vectors.reset();
+        dim = 0;
+      } else if (!this.vectorsConsistent(db, dim)) {
+        log.warn("vector store does not match the index; dropping stale vectors");
+        db.transaction(() => db.query("DELETE FROM vectors").run()).immediate();
+        this.vectors.reset();
+        dim = 0;
+      }
+
+      const segmentIds = db
+        .transaction(() => this.storeSession(db, path, entry))
+        .immediate();
+
+      let embedded = 0;
+      if (embedder) {
+        const filled = await this.embedMissing(db, embedder, dim, entry.id);
+        embedded = filled.embedded;
+        dim = filled.dim;
+      }
+
+      this.writeMeta(db, {
+        schema: String(SCHEMA_VERSION),
+        chunker: String(CHUNKER_VERSION),
+        embedding_model: embedder?.name ?? meta.embedding_model ?? "",
+        embedding_dim: dim ? String(dim) : meta.embedding_dim ?? "",
+        built_at: new Date().toISOString(),
+      });
+
+      return {
+        index: this.path,
+        session: entry.id,
+        chunks: segmentIds.length,
+        embedded_chunks: embedded,
+        seconds: Math.round((performance.now() - started) / 10) / 100,
+      };
+    } finally {
+      db.close();
+    }
+  }
+
+  /**
+   * Embed chunks that have no vector yet — the whole index for a backfill, or
+   * one conversation after ingest, so the hot path never scans the archive.
+   * Bytes are appended to the store before the rows that name them, so a crash
+   * can only ever leave unreferenced bytes behind — never a row pointing at a
+   * slot that was never written.
+   */
+  private async embedMissing(
+    db: Database,
+    embedder: EmbeddingSource,
+    dim: number,
+    sessionId?: string,
+  ): Promise<{ embedded: number; dim: number }> {
+    const filter = sessionId ? "AND s.session_id = ?" : "";
+    const missing = db
+      .query<{ id: number; text: string }, string[]>(
+        `SELECT s.id, s.text
+         FROM segments s
+         LEFT JOIN vectors v ON v.segment_id = s.id
+         WHERE v.segment_id IS NULL ${filter}
+         ORDER BY s.id`,
+      )
+      .all(...(sessionId ? [sessionId] : []));
+    const insert = db.query(
+      "INSERT INTO vectors (slot, segment_id) VALUES (?, ?)",
+    );
+    let current = dim;
+    let embedded = 0;
+    for (let offset = 0; offset < missing.length; offset += EMBED_BATCH) {
+      const batch = missing.slice(offset, offset + EMBED_BATCH);
+      const vectors = await embedder.encode(batch.map((row) => row.text));
+      if (vectors.length !== batch.length) {
+        throw new Error(
+          `embedder returned ${vectors.length} vectors for ${batch.length} chunks`,
+        );
+      }
+      for (const vector of vectors) {
+        if (!current) current = vector.length;
+        if (vector.length !== current) {
+          throw new Error(
+            `embedding dimension changed from ${current} to ${vector.length}`,
+          );
+        }
+      }
+      const slots = vectors.map((vector) => this.vectors.append(vector));
+      db.transaction(() => {
+        batch.forEach((row, index) => insert.run(slots[index]!, row.id));
+      }).immediate();
+      embedded += batch.length;
+    }
+    return { embedded, dim: current };
+  }
+
   private hasEmbeddings(db: Database): boolean {
     return (
       db
-        .query<{ one: number }, []>(
-          "SELECT 1 AS one FROM segments WHERE embedding IS NOT NULL LIMIT 1",
-        )
+        .query<{ one: number }, []>("SELECT 1 AS one FROM vectors LIMIT 1")
         .get() !== null
     );
   }
@@ -599,16 +881,10 @@ export class Index {
   ): LexicalRow[] {
     const expression = ftsQuery(query);
     if (!expression) return [];
+    const range = dateRange(startDate, endDate, "session.started_at");
     const conditions = ["segments_fts MATCH ?"];
-    const params: Array<string | number> = [expression];
-    if (startDate) {
-      conditions.push("substr(session.started_at, 1, 10) >= ?");
-      params.push(startDate);
-    }
-    if (endDate) {
-      conditions.push("substr(session.started_at, 1, 10) <= ?");
-      params.push(endDate);
-    }
+    const params: Array<string | number> = [expression, ...range.params];
+    if (range.clause) conditions.push(range.clause);
     params.push(FTS_LIMIT);
     try {
       return db
@@ -630,6 +906,11 @@ export class Index {
     }
   }
 
+  /**
+   * Score the question against the mapped vector file and keep only the best
+   * FTS_LIMIT chunk ids; the text of those few is then read from SQLite.
+   * Nothing is copied per row and nothing is sorted beyond the shortlist.
+   */
   private async semanticRows(
     db: Database,
     query: string,
@@ -637,35 +918,51 @@ export class Index {
     startDate?: string | null,
     endDate?: string | null,
   ): Promise<SemanticRow[]> {
-    const conditions = ["g.embedding IS NOT NULL"];
-    const params: string[] = [];
-    if (startDate) {
-      conditions.push("substr(session.started_at, 1, 10) >= ?");
-      params.push(startDate);
-    }
-    if (endDate) {
-      conditions.push("substr(session.started_at, 1, 10) <= ?");
-      params.push(endDate);
-    }
-    const rows = db
-      .query<SemanticRow, string[]>(
-        `SELECT g.id AS segment_id, g.session_id, g.kind, g.seq, g.text,
-                g.char_start, g.char_end, g.start_s, g.end_s, g.embedding
-         FROM segments g
+    const range = dateRange(startDate, endDate, "session.started_at");
+    const conditions = ["1 = 1"];
+    const params: string[] = [...range.params];
+    if (range.clause) conditions.push(range.clause);
+    const ids = db
+      .query<{ slot: number; segment_id: number }, string[]>(
+        `SELECT v.slot, v.segment_id
+         FROM vectors v
+         JOIN segments g ON g.id = v.segment_id
          JOIN sessions session ON session.id = g.session_id
-         WHERE ${conditions.join(" AND ")}`,
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY v.slot`,
       )
       .all(...params);
-    if (!rows.length) return [];
+    if (!ids.length) return [];
     const queryVector = (await embedder.encode([query]))[0]!;
-    return rows
-      .map((row) => ({
-        row,
-        score: dot(vectorFromBlob(row.embedding), queryVector),
-      }))
-      .sort((left, right) => right.score - left.score)
-      .slice(0, FTS_LIMIT)
-      .map(({ row, score }) => ({ ...row, semantic_score: score }));
+    const dim = queryVector.length;
+    const all = this.vectors.load(dim);
+    if (!all || all.length < (ids[ids.length - 1]!.slot + 1) * dim) {
+      log.warn("vector store is missing or truncated; run `bun run index`");
+      return [];
+    }
+
+    const scores = new Float32Array(ids.length);
+    for (let i = 0; i < ids.length; i += 1) {
+      scores[i] = dot(all.subarray(ids[i]!.slot * dim, (ids[i]!.slot + 1) * dim), queryVector);
+    }
+    const best = topK(scores, FTS_LIMIT, (index) => ids[index]!.segment_id);
+    if (!best.length) return [];
+
+    const placeholders = best.map(() => "?").join(",");
+    const rows = new Map(
+      db
+        .query<Omit<SemanticRow, "semantic_score">, number[]>(
+          `SELECT id AS segment_id, session_id, kind, seq, text,
+                  char_start, char_end, start_s, end_s
+           FROM segments WHERE id IN (${placeholders})`,
+        )
+        .all(...best.map((hit) => hit.index))
+        .map((row) => [row.segment_id, row]),
+    );
+    return best.flatMap((hit) => {
+      const row = rows.get(hit.index);
+      return row ? [{ ...row, semantic_score: hit.score }] : [];
+    });
   }
 
   async search(
@@ -775,19 +1072,9 @@ export class Index {
     }
     const startDate = options.startDate;
     const endDate = options.endDate;
-    const dateConditions: string[] = [];
-    const dateParams: string[] = [];
-    if (startDate) {
-      dateConditions.push("substr(s.started_at, 1, 10) >= ?");
-      dateParams.push(startDate);
-    }
-    if (endDate) {
-      dateConditions.push("substr(s.started_at, 1, 10) <= ?");
-      dateParams.push(endDate);
-    }
-    const where = dateConditions.length
-      ? `WHERE ${dateConditions.join(" AND ")}`
-      : "";
+    const range = dateRange(startDate, endDate, "s.started_at");
+    const where = range.clause ? `WHERE ${range.clause}` : "";
+    const dateParams = range.params;
     const db = this.connect();
     try {
       const days = db
@@ -825,16 +1112,9 @@ export class Index {
         return { nodes: [], links: [], clusters: [], days };
       }
 
-      const rowConditions = ["g.embedding IS NOT NULL"];
-      const rowParams: string[] = [];
-      if (startDate) {
-        rowConditions.push("substr(s.started_at, 1, 10) >= ?");
-        rowParams.push(startDate);
-      }
-      if (endDate) {
-        rowConditions.push("substr(s.started_at, 1, 10) <= ?");
-        rowParams.push(endDate);
-      }
+      const rowConditions = ["1 = 1"];
+      const rowParams: string[] = [...dateParams];
+      if (range.clause) rowConditions.push(range.clause);
       const rows = db
         .query<
           {
@@ -843,20 +1123,32 @@ export class Index {
             kind: string;
             seq: number;
             text: string;
-            embedding: Uint8Array;
+            slot: number;
           },
           string[]
         >(
           `SELECT g.id AS segment_id, g.session_id, g.kind, g.seq,
-                  g.text, g.embedding
+                  g.text, v.slot
            FROM segments g
+           JOIN vectors v ON v.segment_id = g.id
            JOIN sessions s ON s.id = g.session_id
            WHERE ${rowConditions.join(" AND ")}
            ORDER BY g.session_id, g.kind, g.seq`,
         )
         .all(...rowParams);
 
-      const vectors = rows.map((row) => vectorFromBlob(row.embedding));
+      // k-means needs a dense array per point; the sidecar is only mapped for
+      // the duration of this call, so reading is a view, not a copy.
+      const dim = Number(this.meta(db).embedding_dim ?? 0);
+      const all = dim > 0 ? this.vectors.load(dim) : null;
+      const vectors = rows.flatMap((row) => {
+        if (!all || (row.slot + 1) * dim > all.length) return [];
+        return [all.subarray(row.slot * dim, (row.slot + 1) * dim)];
+      });
+      if (vectors.length !== rows.length) {
+        log.warn("vector store does not cover every chunk; run `bun run index`");
+        return { nodes: [], links: [], clusters: [], days };
+      }
       const labels =
         rows.length >= 4
           ? kmeans(
