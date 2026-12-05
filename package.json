@@ -19,7 +19,7 @@
     "transcribe": "bun run src/cli.ts transcribe",
     "build": "bun build web/src/main.ts --outdir web/dist --target browser --entry-naming app.js",
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test tests/"
   },
   "dependencies": {
     "bun-serial": "^0.9.0",

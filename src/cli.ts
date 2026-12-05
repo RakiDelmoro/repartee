@@ -2,6 +2,7 @@ import { parseArgs } from "node:util";
 import { resolve } from "node:path";
 
 import { config, ensureDirs } from "./config.ts";
+import { CohereTranscriber } from "./asr.ts";
 import { EmbeddingClient, InferenceClient } from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
@@ -60,7 +61,11 @@ async function worker(args: string[]): Promise<void> {
   const root = resolve(text(parsed.values["knowledge-base"], config.knowledgeBaseDir));
   const recordings = resolve(text(parsed.values.recordings, config.recordingsDir));
   const inference = new InferenceClient();
-  const transcriber: Transcriber = inference;
+  const asr = new CohereTranscriber();
+  const transcriber: Transcriber = {
+    transcribe: (path) => asr.transcribe(path),
+    summarize: (text) => inference.summarize(text),
+  };
   const index = new Index(config.indexPath);
   const embedder = new EmbeddingClient();
   // Indexing one new conversation must not depend on the archive's size, so
@@ -81,7 +86,15 @@ async function worker(args: string[]): Promise<void> {
     pollSeconds: numberValue(parsed.values.poll, config.workerPollSeconds),
     transcriber,
     once: flag(parsed.values.once),
-    ready: () => inference.health(),
+    ready: async () => {
+      if (!asr.available()) {
+        log.warn(
+          `ASR not ready: need ${asr.binary} and ${asr.model}`,
+        );
+        return false;
+      }
+      return inference.health();
+    },
     onStored,
   });
 }
@@ -240,9 +253,14 @@ async function main(): Promise<void> {
     const audio = parsed.positionals[0];
     if (!audio) throw new Error("process needs a WAV path");
     ensureDirs();
+    const asr = new CohereTranscriber();
+    const inference = new InferenceClient();
     const row = await processRecording(
       resolve(audio),
-      new InferenceClient(),
+      {
+        transcribe: (path) => asr.transcribe(path),
+        summarize: (text) => inference.summarize(text),
+      },
       resolve(text(parsed.values["knowledge-base"], config.knowledgeBaseDir)),
       { force: flag(parsed.values.force) },
     );
@@ -257,8 +275,8 @@ async function main(): Promise<void> {
     });
     const audio = parsed.positionals[0];
     if (!audio) throw new Error("transcribe needs a WAV path");
-    const client = new InferenceClient({
-      language: text(parsed.values.language, config.language),
+    const client = new CohereTranscriber({
+      language: text(parsed.values.language, config.asrLanguage),
     });
     const transcript = await client.transcribe(resolve(audio));
     const payload = flag(parsed.values.json)

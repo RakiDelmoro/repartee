@@ -2,7 +2,12 @@
     "name": "Repartee Development Container",
     "build": { "dockerfile": "Dockerfile" },
     "runArgs": [
-        "--gpus=all"
+        "--gpus=all",
+        // The XIAO's USB CDC node (ttyACM, major 166) lives in Docker Desktop's
+        // VM, not in this container's /dev. Attach the board on Windows with
+        // `usbipd attach --wsl docker-desktop --busid 5-1`; this rule lets the
+        // container open the node .devcontainer/setup-serial.sh creates.
+        "--device-cgroup-rule=c 166:* rwm"
     ],
 
     // omp writes auth, config (agent/config.yml) and sessions to ~/.omp.
@@ -11,5 +16,5 @@
 
     "remoteUser": "root",
     "postCreateCommand": "bun install && bash .devcontainer/setup-models.sh",
-    "postStartCommand": "bun install --frozen-lockfile && bash .devcontainer/setup-models.sh"
+    "postStartCommand": "bun install --frozen-lockfile && bash .devcontainer/setup-models.sh && bash .devcontainer/setup-serial.sh"
 }

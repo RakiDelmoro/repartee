@@ -43,4 +43,11 @@ fetch \
   "$ROOT/models/granite-embedding-english-r2-GGUF/granite-embedding-english-r2-Q8_0.gguf" \
   160208224
 
+# Cohere Transcribe 03-2026 Q8_0. The upstream CohereLabs repo is gated; this
+# handy-computer re-quantization is Apache-2.0 and ungated.
+fetch \
+  "https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf/resolve/main/cohere-transcribe-03-2026-Q8_0.gguf" \
+  "$ROOT/models/cohere-transcribe-03-2026-Q8_0.gguf" \
+  2410655232
+
 echo "model assets ready in $ROOT/models"

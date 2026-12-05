@@ -1,19 +1,7 @@
-import { unlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-import {
-  cleanText,
-  encodeWav,
-  loadAudioFile,
-  planChunks,
-  shouldSplitEmpty,
-  sliceSamples,
-  TARGET_RATE,
-} from "./audio.ts";
+import { cleanText } from "./audio.ts";
 import { config } from "./config.ts";
 import { logger } from "./log.ts";
-import type { SearchHit, Transcript } from "./types.ts";
+import type { SearchHit } from "./types.ts";
 
 const log = logger("inference");
 
@@ -103,26 +91,17 @@ function contentOf(payload: unknown): string {
 export class InferenceClient {
   readonly url: string;
   readonly model: string;
-  readonly language: string;
-  readonly chunkSeconds: number;
-  readonly maxNewTokens: number;
   readonly timeoutMs: number;
 
   constructor(
     options: {
       url?: string;
       model?: string;
-      language?: string;
-      chunkSeconds?: number;
-      maxNewTokens?: number;
       timeoutMs?: number;
     } = {},
   ) {
     this.url = options.url ?? config.inferenceUrl;
     this.model = options.model ?? config.inferenceModel;
-    this.language = options.language ?? config.language;
-    this.chunkSeconds = options.chunkSeconds ?? config.chunkSeconds;
-    this.maxNewTokens = options.maxNewTokens ?? config.maxNewTokens;
     this.timeoutMs = options.timeoutMs ?? config.inferenceTimeoutMs;
   }
 
@@ -154,86 +133,6 @@ export class InferenceClient {
       timeoutMs,
     );
     return contentOf(payload);
-  }
-
-  private async transcribeChunk(
-    samples: Float32Array,
-    depth = 0,
-  ): Promise<string> {
-    const temp = join(
-      tmpdir(),
-      `repartee-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.wav`,
-    );
-    try {
-      await Bun.write(temp, encodeWav(samples));
-      const data = Buffer.from(await Bun.file(temp).arrayBuffer()).toString(
-        "base64",
-      );
-      const text = await this.generate(
-        [
-          {
-            role: "system",
-            content: `Perform ASR in ${this.language}.`,
-          },
-          {
-            role: "user",
-            content: [
-              {
-                type: "input_audio",
-                input_audio: { data, format: "wav" },
-              },
-            ],
-          },
-        ],
-        this.maxNewTokens,
-      );
-      if (!text && shouldSplitEmpty(samples) && depth < 1) {
-        log.warn(
-          `empty transcript for ${(samples.length / TARGET_RATE).toFixed(1)}s chunk; retrying split`,
-        );
-        const half = Math.floor(samples.length / 2);
-        const left = await this.transcribeChunk(
-          samples.subarray(0, half),
-          depth + 1,
-        );
-        const right = await this.transcribeChunk(
-          samples.subarray(half),
-          depth + 1,
-        );
-        return `${left} ${right}`.trim();
-      }
-      return text;
-    } finally {
-      await unlink(temp).catch(() => {});
-    }
-  }
-
-  async transcribe(path: string): Promise<Transcript> {
-    const started = performance.now();
-    const { samples, sampleRate } = await loadAudioFile(path);
-    const durationS = samples.length / sampleRate;
-    const chunks = planChunks(samples, sampleRate, this.chunkSeconds);
-    log.info(`${path}: ${durationS.toFixed(2)} s, ${chunks.length} chunk(s)`);
-
-    const pieces: string[] = [];
-    for (let i = 0; i < chunks.length; i += 1) {
-      const chunk = chunks[i]!;
-      log.info(
-        `chunk ${i + 1}/${chunks.length}: ${chunk.startS.toFixed(2)}-${chunk.endS.toFixed(2)} s`,
-      );
-      const part = await this.transcribeChunk(
-        sliceSamples(samples, chunk, sampleRate),
-      );
-      if (part) pieces.push(part);
-    }
-    return {
-      text: pieces.join(" ").trim(),
-      language: this.language,
-      durationS,
-      chunks,
-      model: this.model,
-      elapsedS: (performance.now() - started) / 1000,
-    };
   }
 
   private async summaryOnce(text: string): Promise<string> {

@@ -2,6 +2,7 @@ import { existsSync, readdirSync, statSync, unlinkSync, writeFileSync } from "no
 import { basename, join, relative, resolve } from "node:path";
 
 import { config } from "./config.ts";
+import { AsrUnavailableError } from "./asr.ts";
 import { InferenceUnavailableError } from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
@@ -200,7 +201,10 @@ export async function processReady(
       processed += 1;
       await options.onStored?.(entry);
     } catch (error) {
-      if (error instanceof InferenceUnavailableError) {
+      if (
+        error instanceof InferenceUnavailableError ||
+        error instanceof AsrUnavailableError
+      ) {
         log.warn(
           `inference unavailable; leaving ${basename(path)} queued: ${error.message}`,
         );

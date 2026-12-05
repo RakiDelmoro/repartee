@@ -7,14 +7,17 @@ flowchart LR
   R["XIAO ESP32-S3 Plus<br/>XVF3800 I2S"] --> W["receiver"]
   W -->|"WAV + .done"| Q["data/recordings/YYYY-MM-DD/"]
   Q --> K["worker"]
+  K --> T["transcribe-cli<br/>Cohere Transcribe"]
   K --> L["llama-server<br/>LFM3-Omni"]
   K --> M["knowledge-base/YYYY-MM-DD/"]
   M --> I["SQLite FTS5 + Granite"]
   I --> U["web UI"]
 ```
 
-All application code is Bun + TypeScript. Model inference is a separate
-`llama-server` process.
+All application code is Bun + TypeScript. Three local models do the work:
+**Cohere Transcribe 03-2026** for speech-to-text (a `transcribe-cli` subprocess),
+**LFM3-Omni-2B** for summaries and answers, and **Granite Embedding English R2**
+for search (both `llama-server` processes).
 
 The recorder firmware is
 [`RakiDelmoro/conversation-recorder`](https://github.com/RakiDelmoro/conversation-recorder).
@@ -32,80 +35,179 @@ Build/flash instructions, the `srmodels.bin` model partition, and the custom
 partition table live in the firmware README. Flash order: binary, model at
 `0x400000`, partition table at `0x8000` last.
 
-## Quick start: Windows + Docker Desktop
+## Development: everything runs in the VS Code devcontainer
 
-Docker Desktop cannot pass a WSL USB device into its VM. The receiver therefore
-runs in Ubuntu WSL; worker, llama-server, and UI run in the devcontainer. They
-share the workspace folder.
+**This is the development phase. There is no production deployment** — no
+`Dockerfile`, no `compose.yaml`, no images. Everything runs from this one
+devcontainer; do not look for a deployment path, there isn't one yet.
 
-```powershell
-# PowerShell, as Administrator
-usbipd list
-usbipd attach --wsl --distribution Ubuntu --busid <BUSID>
-```
+In development, every service runs inside the single VS Code devcontainer on
+Windows + Docker Desktop: the two `llama-server` processes, the receiver, the
+worker, and the web UI. Nothing runs in a separate WSL distro, and `docker
+compose` is not used.
 
-```text
-VS Code → Dev Containers: Reopen in Container
-```
+### One-time setup
+
+1. **Windows:** install [usbipd-win](https://github.com/dorssel/usbipd-win) and
+   WSL 2 with a Linux distro (for example `Ubuntu-24.04`). Docker Desktop must
+   use the WSL 2 backend.
+2. **Windows, PowerShell as Administrator:** share the board once per USB port.
+   Find it in `usbipd list` → **Connected**: the XIAO native USB device
+   (`303a:1001`, `USB JTAG/serial debug unit`). Do not pick the FTDI
+   `0403:6014` converter or the XVF3800 USB-audio port.
+
+   ```powershell
+   $BUSID = "5-1"               # replace with the current BUSID
+   usbipd bind --busid $BUSID   # once per port/device
+   ```
+
+3. **VS Code:** `Dev Containers: Rebuild Container`. The image already carries
+   `llama-server` and a CUDA `transcribe-cli`; `postCreateCommand` runs
+   `bun install` and downloads about 4.1 GB of model weights into `models/`.
+
+`--device-cgroup-rule=c 166:* rwm` in `.devcontainer/devcontainer.json`
+(`166` is the ttyACM major) lets the container open the serial device, and
+`.devcontainer/setup-serial.sh` creates `/dev/ttyACM0` on every start.
+
+### Daily flow
+
+1. **Attach the board to WSL.** Windows PowerShell **as Administrator**, in its
+   own window that stays open:
+
+   ```powershell
+   usbipd list
+   usbipd attach --wsl --busid <BUSID> --auto-attach
+   ```
+
+   - usbipd 5.x takes the distribution as an argument to `--wsl`
+     (`--wsl Ubuntu-24.04 --busid <BUSID>`); with no value it uses the default
+     distro. The old `--wsl --distribution Ubuntu` form is rejected.
+   - `--auto-attach` keeps re-attaching, so replugging the cable or moving the
+     board to another port needs no new command. `usbipd bind` is per port.
+   - The BUSID changes when you use another USB port; read it from
+     `usbipd list`.
+   - Close any Windows program holding the port (serial monitor, Arduino or
+     ESP-IDF monitor) first; usbipd cannot attach a device in use.
+
+2. **Open the devcontainer.** `VS Code → Dev Containers: Reopen in Container`.
+   `postStartCommand` runs `bun install`, verifies the models, and runs
+   `.devcontainer/setup-serial.sh`, which prints
+   `[serial] /dev/ttyACM0 ready (c 166:0)`.
+
+3. **Check the device is visible in the container** (VS Code terminal):
+
+   ```bash
+   ls -l /dev/ttyACM0
+   ```
+
+4. **Start all services** in the VS Code terminal:
+
+   ```bash
+   bun run dev
+   ```
+
+   `dev.ts` starts, in order: `omni` (`llama-server`, LFM3-Omni on
+   `127.0.0.1:8080`) and `granite` (embeddings on `127.0.0.1:8081`), waits for
+   their `/health`, then `receiver`, `worker`, and `web`. It prefixes every
+   line with the service name, restarts a crashed service after 2 s, and
+   `Ctrl-C` stops everything. A normal start looks like:
+
+   ```text
+   [omni] ... listening on 127.0.0.1:8080
+   [granite] ... listening on 127.0.0.1:8081
+   [receiver] serial: reading /dev/ttyACM0, writing to /workspaces/repartee/data/recordings
+   [receiver] serial: /dev/ttyACM0 open
+   [worker] watching /workspaces/repartee/data/recordings, writing /workspaces/repartee/knowledge-base
+   [web] listening on http://127.0.0.1:3000
+   [dev] ready — Ctrl-C stops everything
+   ```
+
+   `receiver` appears only when `/dev/ttyACM0` exists; if it is missing, `dev`
+   prints `serial device /dev/ttyACM0 not present; skipping receiver` and the
+   other services still run.
+
+5. **Open the UI** at <http://127.0.0.1:3000>. New recordings appear in
+   `data/recordings/YYYY-MM-DD/`; the worker picks up each `.done` file and
+   writes `knowledge-base/YYYY-MM-DD/<id>.md`.
+
+### Running services individually
+
+`bun run dev` is the supported path. Splitting it is useful when debugging one
+service, but the receiver owns the serial device and only one process may open
+it.
+
+| Command | Starts |
+|---|---|
+| `bun run dev` | omni, granite, receiver, worker, web |
+| `bun run dev:web` | omni, granite, worker, web — no receiver |
+| `bun run receiver` | receiver only (foreground; `Ctrl-C` finalizes) |
+| `bun run worker` | worker only |
+| `bun run web` | API + UI only |
+
+`bun run receiver` alone is enough for capture: it writes WAV files and `.done`
+markers, and needs neither GPU nor models. `bun run dev:web` plus a separate
+`bun run receiver` is the same split in two terminals.
+
+### Device access in the devcontainer
+
+usbipd attaches to the WSL 2 kernel shared by every distro, `docker-desktop`
+included, so the board's ttyACM node appears in the container's sysfs even
+though Docker Desktop cannot hot-plug USB. Only `/dev` and the device cgroup
+are missing, and the devcontainer covers both:
 
 ```bash
-# container terminal
-bun run dev:web
+cat /sys/class/tty/ttyACM0/dev   # 166:0 — the node the script recreates
+bash .devcontainer/setup-serial.sh
 ```
 
-```bash
-# Ubuntu WSL terminal
-cd /path/to/repartee       # e.g. /mnt/c/Users/<you>/repartee on Windows
-bun install
-bun run receiver
-```
+| `setup-serial.sh` output | Meaning | Fix |
+|---|---|---|
+| `/dev/ttyACM0 ready (c 166:0)` | ready | — |
+| `… ttyACM0 absent; run 'usbipd attach …'` | not attached | run step 1 of the daily flow, then rerun the script |
+| `… cannot be opened` | container predates the `runArgs` rule | `Dev Containers: Rebuild Container` |
 
-Open <http://127.0.0.1:3000>. New recordings appear in
-`data/recordings/YYYY-MM-DD/`; the container worker processes their `.done`
-files.
+If the major is not `166`, read it from `cat /sys/class/tty/ttyACM0/dev` and
+update the `runArgs` rule.
 
-Daily flow:
+### Known issue: slow catch-up after a backlog
 
-1. `usbipd attach --wsl --distribution Ubuntu --busid <BUSID>`
-2. Reopen the devcontainer
-3. Container: `bun run dev:web`
-4. WSL: `bun run receiver`
-5. Open the UI
+The firmware buffers up to 4 MB (about 128 s) of unacknowledged audio in PSRAM
+and rewinds to the last ACK whenever it sees no progress for 2 s. The receiver
+ACKs every 100 ms AUDIO record, which overflows the firmware's 512-byte RX
+buffer while a backlog drains, so most ACKs are discarded and the device
+retransmits about 2.4 s per 6 s cycle. A 128 s backlog then takes minutes, and
+the segment can end with `END … reason=1` (queue overflow).
 
-The BUSID changes when you use another USB port. Use the current value from
-`usbipd list`.
+Start `bun run dev` (or `bun run receiver`) before speaking, and leave it
+running: with nothing reading the port, the board fills its ring and drops
+audio. A host-side ACK throttle in `src/receiver.ts` would fix the catch-up
+rate; it is not implemented yet.
 
 ## USB device
 
 The receiver owns one serial device. Only one process may open it.
 
-Windows: look in `usbipd list` → **Connected** for the XIAO native USB device
-(`303a:1001`, `USB JTAG/serial debug unit`). Do not use the FTDI `0403:6014`
-converter or the XVF3800 USB-audio port. Bridge chips such as CP210x
-(`10c4:ea60`), CH340 (`1a86:7523`), or FTDI (`0403:6014`) only apply if that is
-what your board actually uses.
+Windows: see step 1 of [One-time setup](#one-time-setup) for `usbipd list`,
+`bind`, and `attach`.
 
-```powershell
-$BUSID = "6-2"                 # replace with the current BUSID
-usbipd bind --busid $BUSID     # once per port/device
-usbipd attach --wsl --distribution Ubuntu --busid $BUSID
-```
-
-Verify in Ubuntu and attach again after every replug:
-
-```bash
-ls -l /dev/ttyACM0 /dev/ttyUSB*
-```
-
-Native ESP32-S3 USB CDC is `/dev/ttyACM0`; a bridge is normally
-`/dev/ttyUSB0`. On native Linux, add the user to `dialout` if permission is
-denied.
+Native ESP32-S3 USB CDC is `/dev/ttyACM0`; a bridge chip (CP210x `10c4:ea60`,
+CH340 `1a86:7523`, FTDI `0403:6014`) is normally `/dev/ttyUSB0` — pass it with
+`REPARTEE_SERIAL=/dev/ttyUSB0` or `bun run receiver --serial /dev/ttyUSB0`. On
+native Linux (no WSL), add the user to `dialout` if permission is denied.
 
 ## Models
 
-The devcontainer image contains the pinned CUDA 12.8 `llama-server`. Model
-weights are data and live in the workspace `models/` folder; they are not baked
-into the image.
+Three models, all local, all downloaded into the workspace `models/` folder:
+
+| Role | Model | File | Size |
+|---|---|---|---|
+| Speech-to-text (ASR) | [Cohere Transcribe 03-2026](https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf), Q8_0 GGUF | `models/cohere-transcribe-03-2026-Q8_0.gguf` | 2.41 GB |
+| Summaries and `/api/ask` | [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF), Q4_K_M + Q8_0 projector | `models/LFM3-Omni-2B-GGUF/…` | 1.10 + 0.51 GB |
+| Search embeddings | [Granite Embedding English R2](https://huggingface.co/mrutkows/granite-embedding-english-r2-GGUF), Q8_0 | `models/granite-embedding-english-r2-GGUF/…` | 0.16 GB |
+
+The devcontainer image contains the runtimes — the pinned CUDA 12.8
+`llama-server` and a CUDA build of `transcribe-cli`. Model weights are data:
+they are not baked into the image.
 
 `.devcontainer/setup-models.sh` runs from `postCreateCommand` and
 `postStartCommand`. It checks each file by size and downloads only what is
@@ -115,52 +217,68 @@ missing into:
 models/LFM3-Omni-2B-GGUF/LFM3-Omni-2B-Q4_K_M.gguf
 models/LFM3-Omni-2B-GGUF/mmproj-LFM3-Omni-2B-Q8_0.gguf
 models/granite-embedding-english-r2-GGUF/granite-embedding-english-r2-Q8_0.gguf
+models/cohere-transcribe-03-2026-Q8_0.gguf
 ```
 
-The first run downloads roughly 1.7 GB. Later starts skip existing files. Model
+The first run downloads roughly 4.1 GB. Later starts skip existing files. Model
 updates are file replacements; they do not rebuild the image.
 
-Outside the devcontainer, install `llama-server` and set
-`REPARTEE_LLAMA_SERVER`, `REPARTEE_OMNI_GGUF`, `REPARTEE_MMPROJ_GGUF`, and
-`REPARTEE_EMBEDDING_GGUF`.
+### Speech-to-text: Cohere Transcribe 03-2026
+
+The ASR model is **Cohere Transcribe 03-2026**, Cohere's open 2B-parameter
+audio-in/text-out speech recognition model: a Conformer encoder with a
+Transformer decoder, Apache-2.0, trained on 14 languages. We run the
+[handy-computer GGUF conversion](https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf)
+(Q8_0, 2.41 GB) through
+[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)'s
+`transcribe-cli`. The upstream `CohereLabs` repository is gated; the
+`handy-computer` GGUF is not.
+
+- **It is the only speech model.** LFM3-Omni used to transcribe; it now only
+  does summaries and `/api/ask`. Nothing else in the pipeline touches audio.
+- **Input is 16 kHz mono WAV.** The receiver already writes that format, so the
+  worker passes recordings straight through.
+- **Chunking is ours, not the model's.** `src/audio.ts` cuts a recording into
+  pause-aligned chunks of at most `REPARTEE_ASR_CHUNK_SECONDS` (35 s) and
+  `src/asr.ts` decodes all of them in one `transcribe-cli --batch` call, so the
+  model loads once per recording.
+- **Chunk length matters.** Upstream validates ~35 s clips. At 35 s the model
+  tracks the previous ASR's word counts; at 60 s it drops ~18% of words and at
+  360 s it loops. Keep `REPARTEE_ASR_CHUNK_SECONDS` at 35.
+- **The repetition guard truncates.** When a decode starts looping,
+  `transcribe-cli` stops and reports `output repetition`. The worker treats that
+  as a failed job, so an incomplete transcript is never stored. Retry with
+  `bun run process <wav> --force`.
+- **No auto-detect, no timestamps, no translation.** The model covers 14
+  languages but the language is passed explicitly
+  (`REPARTEE_ASR_LANGUAGE`, default `en`), and output is plain text.
+- **Backends.** `transcribe-cli` runs on CUDA in the devcontainer
+  (`REPARTEE_ASR_BACKEND=auto` picks the GPU build); `cpu` is about 3× realtime
+  instead of 30×.
+
+Try it on one file without the worker:
+
+```bash
+bun run transcribe data/recordings/<date>/<id>.wav --json
+```
 
 ## Development
 
-- **Windows + Docker Desktop:** use the split described in Quick start.
-- **Native Linux or Docker Engine inside WSL:** use the single-command flow:
-
-  ```bash
-  bun run dev
-  ```
-
-  It starts llama-server, receiver, worker, and UI.
-
-`bun run dev:web` starts worker, inference, and UI but skips the receiver. Use it
-when capture runs on another host.
-
-The worker never loads a model; it calls llama-server over HTTP. If inference is
-down, `.done` files stay queued. If the worker dies, the model stays warm.
-The receiver is independent of both.
-
-## Production
-
-Two images, several containers:
-
-| Image | Contains | Containers |
-|---|---|---|
-| `repartee-app` | Bun, app code, web bundle | `receiver`, `worker`, `web` |
-| `repartee-inference` | llama-server + CUDA runtime | `omni`, `granite` |
+Everything runs inside the VS Code devcontainer — see
+[Development: everything runs in the VS Code devcontainer](#development-everything-runs-in-the-vs-code-devcontainer)
+for the step-by-step flow. On native Linux the same single command applies:
 
 ```bash
-docker compose up -d --build
-docker compose ps
-docker compose logs -f worker
+bun run dev
 ```
 
-Models are mounted read-only from `./models`. Copy `.env.example` to `.env` and
-adjust the model paths. The receiver needs `/dev/ttyACM0` and `dialout`; on
-Docker Desktop, run the receiver on the WSL host instead. Stop with
-`docker compose down`.
+It starts llama-server (Omni + Granite), receiver, worker, and UI, and needs
+`/dev/ttyACM0` present.
+
+The worker never loads an LLM; it calls llama-server over HTTP for summaries and
+spawns `transcribe-cli` for speech-to-text. If either is unavailable, `.done`
+files stay queued. If the worker dies, the models stay warm. The receiver is
+independent of both.
 
 ## Commands
 
@@ -176,7 +294,7 @@ Docker Desktop, run the receiver on the WSL host instead. Stop with
 | `bun run conversations` | recent conversations |
 | `bun run show <id>` | one conversation with transcript |
 | `bun run process <wav>` | process one file; `--force` replaces |
-| `bun run transcribe <wav>` | transcript only; `--json` |
+| `bun run transcribe <wav>` | transcript only; `--json`, `--language` |
 
 `index` uses the embedding server when available and falls back to lexical
 search. `search` falls back to Markdown search when the index is missing.
@@ -207,7 +325,12 @@ The worker also reads legacy flat `data/recordings/*.wav` files. Audio stays in
 | `REPARTEE_INFERENCE_MODEL` | `LFM3-Omni-2B` | request model label |
 | `REPARTEE_EMBEDDINGS_URL` | `http://127.0.0.1:8081/v1` | embeddings server |
 | `REPARTEE_EMBEDDINGS_MODEL` | `granite-embedding-english-r2` | request model label |
-| `REPARTEE_STT_LANGUAGE` | `English` | ASR language |
+| `REPARTEE_STT_LANGUAGE` | `English` | transcript language label |
+| `REPARTEE_ASR_BINARY` | `<home>/vendor/transcribe.cpp/build-cuda/bin/transcribe-cli`; the devcontainer image sets `/usr/local/bin/transcribe-cli` | transcribe-cli path; falls back to `build/` |
+| `REPARTEE_ASR_GGUF` | `<home>/models/cohere-transcribe-03-2026-Q8_0.gguf` | ASR GGUF path |
+| `REPARTEE_ASR_BACKEND` | `auto` | `cuda` or `cpu` |
+| `REPARTEE_ASR_CHUNK_SECONDS` | `35` | pause-aligned ASR chunk length |
+| `REPARTEE_ASR_LANGUAGE` | `en` | ISO code passed to transcribe-cli |
 | `REPARTEE_SUMMARY` | `1` | `0` stores transcripts without summaries |
 | `REPARTEE_WORKER_POLL` | `2` | worker poll seconds |
 | `REPARTEE_WEB_HOST` | `127.0.0.1` | web bind address |
@@ -241,19 +364,23 @@ bun run typecheck
 ```
 
 Tests cover the framer, WAV writer, receiver ingest/resume, knowledge base,
-hybrid search, neural clustering, and worker pipeline. They need no model or
-serial device. A hardware test is still required for the board and XVF3800 I2S
-firmware.
+hybrid search, neural clustering, ASR batch contract, and worker pipeline. They
+need no model or serial device. A hardware test is still required for the board
+and XVF3800 I2S firmware.
 
 ## Troubleshooting
 
 | Symptom | Check |
 |---|---|
 | no KB entries | receiver and worker running; `.done` exists |
-| jobs stay queued | `REPARTEE_INFERENCE_URL`; `llama-server /health` |
+| jobs stay queued | `REPARTEE_INFERENCE_URL`; `llama-server /health`; `REPARTEE_ASR_BINARY` and `REPARTEE_ASR_GGUF` exist |
 | `.error` file | `bun run process <wav> --force` |
+| `.error` mentions repetition guard | chunk looped; retry, or lower `REPARTEE_ASR_CHUNK_SECONDS` |
+| short or missing transcript | chunk too long; keep `REPARTEE_ASR_CHUNK_SECONDS` at 35 |
 | lexical-only UI | embeddings server or Granite GGUF missing |
 | serial permission denied | add user to `dialout` |
-| `/dev/ttyACM0` missing | `usbipd attach --wsl --distribution Ubuntu` |
+| `/dev/ttyACM0` missing | `usbipd attach --wsl --busid <BUSID>`; then `bash .devcontainer/setup-serial.sh` in the container |
+| `setup-serial.sh` says cannot be opened | `Dev Containers: Rebuild Container` (the `--device-cgroup-rule` is missing) |
+| repeated `START … first=N`, no `END` | ACK backlog; see [Known issue](#known-issue-slow-catch-up-after-a-backlog) |
 | XVF3800 not on I2S | flash I2S image; USB firmware exposes ALSA |
 | empty transcripts | XVF3800 routing / `I2S_CHANNEL` in firmware |

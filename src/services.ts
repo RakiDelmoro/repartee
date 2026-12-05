@@ -131,6 +131,20 @@ function serialPresent(path: string): boolean {
   return existsSync(path);
 }
 
+/** transcribe-cli and the ASR GGUF are both required before the worker runs. */
+export function asrPresent(): boolean {
+  const missing = [config.asrBinary, config.asrModel].filter(
+    (path) => !existsSync(path),
+  );
+  if (missing.length) {
+    console.warn(
+      `[dev] ASR not ready; the worker will stay idle. Missing: ${missing.join(", ")}`,
+    );
+    return false;
+  }
+  return true;
+}
+
 export function appServices(): ServiceSpec[] {
   const specs: ServiceSpec[] = [];
   const capture = process.env.REPARTEE_DEV_CAPTURE !== "0";
@@ -147,11 +161,13 @@ export function appServices(): ServiceSpec[] {
       );
     }
   }
-  specs.push({
-    name: "worker",
-    kind: "app",
-    cmd: [process.execPath, "run", "src/cli.ts", "worker"],
-  });
+  if (asrPresent()) {
+    specs.push({
+      name: "worker",
+      kind: "app",
+      cmd: [process.execPath, "run", "src/cli.ts", "worker"],
+    });
+  }
   specs.push({
     name: "web",
     kind: "app",
