@@ -7,7 +7,7 @@ flowchart LR
   R["XIAO ESP32-S3 Plus<br/>XVF3800 I2S"] --> W["receiver"]
   W -->|"WAV + .done"| Q["data/recordings/YYYY-MM-DD/"]
   Q --> K["worker"]
-  K --> T["transcribe-cli<br/>Cohere Transcribe"]
+  K --> T["asr-host<br/>Cohere Transcribe (CPU)"]
   K --> L["llama-server<br/>LFM3-Omni"]
   K --> M["knowledge-base/YYYY-MM-DD/"]
   M --> I["SQLite FTS5 + Granite"]
@@ -15,9 +15,9 @@ flowchart LR
 ```
 
 All application code is Bun + TypeScript. Three local models do the work:
-**Cohere Transcribe 03-2026** for speech-to-text (a `transcribe-cli` subprocess),
+**Cohere Transcribe 03-2026** for speech-to-text (a resident CPU process),
 **LFM3-Omni-2B** for summaries and answers, and **Granite Embedding English R2**
-for search (both `llama-server` processes).
+for search (both `llama-server` processes on the GPU).
 
 The recorder firmware is
 [`RakiDelmoro/conversation-recorder`](https://github.com/RakiDelmoro/conversation-recorder).
@@ -62,7 +62,7 @@ compose` is not used.
    ```
 
 3. **VS Code:** `Dev Containers: Rebuild Container`. The image already carries
-   `llama-server` and a CUDA `transcribe-cli`; `postCreateCommand` runs
+   `llama-server` and the ASR host binary; `postCreateCommand` runs
    `bun install` and downloads about 4.1 GB of model weights into `models/`.
 
 `--device-cgroup-rule=c 166:* rwm` in `.devcontainer/devcontainer.json`
@@ -129,6 +129,52 @@ compose` is not used.
 5. **Open the UI** at <http://127.0.0.1:3000>. New recordings appear in
    `data/recordings/YYYY-MM-DD/`; the worker picks up each `.done` file and
    writes `knowledge-base/YYYY-MM-DD/<id>.md`.
+
+### Plugging in the board after the container is open
+
+The daily flow above attaches the board *before* the container starts, so
+`postStartCommand` creates `/dev/ttyACM0` for you. `/dev` inside the container
+is a fresh tmpfs, so a board plugged in later has no node until you create it.
+Without this step `bun run receiver` only logs
+`open /dev/ttyACM0: No such file or directory` once a second.
+
+1. **Windows, PowerShell as Administrator** — only if no auto-attach loop is
+   already running:
+
+   ```powershell
+   usbipd list
+   usbipd attach --wsl --busid <BUSID> --auto-attach
+   ```
+
+   A running `--auto-attach` loop re-attaches by itself when you replug into the
+   **same USB port**. A **different port** has a new BUSID: `usbipd bind --busid
+   <BUSID>` once, then attach.
+
+2. **Container terminal** — required every time, because `postStartCommand`
+   already ran:
+
+   ```bash
+   bash .devcontainer/setup-serial.sh   # -> /dev/ttyACM0 ready (c 166:0)
+   ```
+
+3. **Capture:**
+
+   ```bash
+   bun run receiver
+   ```
+
+Two things to watch:
+
+- **Only one process may open the device.** If `bun run dev` started while
+  `/dev/ttyACM0` existed, its receiver already owns the port and a second
+  `bun run receiver` fails to open it. Stop one of them.
+- **`bun run dev` decides at startup.** `serialPresent()` is checked once, when
+  `dev` builds its service list. Attach the board after `dev` is running and it
+  will not spawn a receiver; run `bun run receiver` in a second terminal.
+
+After unplugging, `setup-serial.sh` leaves the old `/dev/ttyACM0` node in place,
+so the receiver retries a dead node until you re-attach. Noisy, not harmful —
+re-attaching restores the same major:minor.
 
 ### Running services individually
 
@@ -206,8 +252,8 @@ Three models, all local, all downloaded into the workspace `models/` folder:
 | Search embeddings | [Granite Embedding English R2](https://huggingface.co/mrutkows/granite-embedding-english-r2-GGUF), Q8_0 | `models/granite-embedding-english-r2-GGUF/…` | 0.16 GB |
 
 The devcontainer image contains the runtimes — the pinned CUDA 12.8
-`llama-server` and a CUDA build of `transcribe-cli`. Model weights are data:
-they are not baked into the image.
+`llama-server` and the ASR host binary built from transcribe.cpp. Model weights
+are data: they are not baked into the image.
 
 `.devcontainer/setup-models.sh` runs from `postCreateCommand` and
 `postStartCommand`. It checks each file by size and downloads only what is
@@ -230,36 +276,43 @@ audio-in/text-out speech recognition model: a Conformer encoder with a
 Transformer decoder, Apache-2.0, trained on 14 languages. We run the
 [handy-computer GGUF conversion](https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf)
 (Q8_0, 2.41 GB) through
-[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)'s
-`transcribe-cli`. The upstream `CohereLabs` repository is gated; the
-`handy-computer` GGUF is not.
+[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)'s C API. The
+upstream `CohereLabs` repository is gated; the `handy-computer` GGUF is not.
 
 - **It is the only speech model.** LFM3-Omni used to transcribe; it now only
   does summaries and `/api/ask`. Nothing else in the pipeline touches audio.
+- **It runs on the CPU, resident.** `native/asr-host` is a small C program that
+  loads the model once and serves jobs from the worker over stdin. The GPU
+  belongs to Omni and Granite, so transcribing a recording never competes with
+  an in-flight query. Measured: ~11 s model load once per process, then ~3.4×
+  realtime per recording.
 - **Input is 16 kHz mono WAV.** The receiver already writes that format, so the
   worker passes recordings straight through.
 - **Chunking is ours, not the model's.** `src/audio.ts` cuts a recording into
   pause-aligned chunks of at most `REPARTEE_ASR_CHUNK_SECONDS` (35 s) and
-  `src/asr.ts` decodes all of them in one `transcribe-cli --batch` call, so the
-  model loads once per recording.
+  `src/asr.ts` sends them all to the host as one batch, so the model is loaded
+  once per process rather than once per recording.
 - **Chunk length matters.** Upstream validates ~35 s clips. At 35 s the model
   tracks the previous ASR's word counts; at 60 s it drops ~18% of words and at
   360 s it loops. Keep `REPARTEE_ASR_CHUNK_SECONDS` at 35.
-- **The repetition guard truncates.** When a decode starts looping,
-  `transcribe-cli` stops and reports `output repetition`. The worker treats that
-  as a failed job, so an incomplete transcript is never stored. Retry with
+- **Truncated decodes fail the job.** When a decode starts looping, or stops at
+  the context budget, the host reports it and the worker treats the recording as
+  failed, so an incomplete transcript is never stored. Retry with
   `bun run process <wav> --force`.
 - **No auto-detect, no timestamps, no translation.** The model covers 14
   languages but the language is passed explicitly
   (`REPARTEE_ASR_LANGUAGE`, default `en`), and output is plain text.
-- **Backends.** `transcribe-cli` runs on CUDA in the devcontainer
-  (`REPARTEE_ASR_BACKEND=auto` picks the GPU build); `cpu` is about 3× realtime
-  instead of 30×.
 
 Try it on one file without the worker:
 
 ```bash
 bun run transcribe data/recordings/<date>/<id>.wav --json
+```
+
+To rebuild the host after changing `native/asr-host/main.c`:
+
+```bash
+bash native/asr-host/build.sh /opt/transcribe.cpp/build-cpu
 ```
 
 ## Development
@@ -276,7 +329,7 @@ It starts llama-server (Omni + Granite), receiver, worker, and UI, and needs
 `/dev/ttyACM0` present.
 
 The worker never loads an LLM; it calls llama-server over HTTP for summaries and
-spawns `transcribe-cli` for speech-to-text. If either is unavailable, `.done`
+feeds recordings to the resident ASR host. If either is unavailable, `.done`
 files stay queued. If the worker dies, the models stay warm. The receiver is
 independent of both.
 
@@ -326,11 +379,11 @@ The worker also reads legacy flat `data/recordings/*.wav` files. Audio stays in
 | `REPARTEE_EMBEDDINGS_URL` | `http://127.0.0.1:8081/v1` | embeddings server |
 | `REPARTEE_EMBEDDINGS_MODEL` | `granite-embedding-english-r2` | request model label |
 | `REPARTEE_STT_LANGUAGE` | `English` | transcript language label |
-| `REPARTEE_ASR_BINARY` | `<home>/vendor/transcribe.cpp/build-cuda/bin/transcribe-cli`; the devcontainer image sets `/usr/local/bin/transcribe-cli` | transcribe-cli path; falls back to `build/` |
+| `REPARTEE_ASR_BINARY` | `/opt/asr-host/repartee-asr-host` | ASR host binary; the devcontainer image builds it from `native/asr-host` |
 | `REPARTEE_ASR_GGUF` | `<home>/models/cohere-transcribe-03-2026-Q8_0.gguf` | ASR GGUF path |
-| `REPARTEE_ASR_BACKEND` | `auto` | `cuda` or `cpu` |
 | `REPARTEE_ASR_CHUNK_SECONDS` | `35` | pause-aligned ASR chunk length |
-| `REPARTEE_ASR_LANGUAGE` | `en` | ISO code passed to transcribe-cli |
+| `REPARTEE_ASR_LANGUAGE` | `en` | ISO code passed to the ASR host |
+| `REPARTEE_ASR_THREADS` | `0` | CPU threads for the ASR host; `0` lets the library pick |
 | `REPARTEE_SUMMARY` | `1` | `0` stores transcripts without summaries |
 | `REPARTEE_WORKER_POLL` | `2` | worker poll seconds |
 | `REPARTEE_WEB_HOST` | `127.0.0.1` | web bind address |
@@ -376,6 +429,8 @@ and XVF3800 I2S firmware.
 | jobs stay queued | `REPARTEE_INFERENCE_URL`; `llama-server /health`; `REPARTEE_ASR_BINARY` and `REPARTEE_ASR_GGUF` exist |
 | `.error` file | `bun run process <wav> --force` |
 | `.error` mentions repetition guard | chunk looped; retry, or lower `REPARTEE_ASR_CHUNK_SECONDS` |
+| `ASR host not found at …` | rebuild the image, or `bash native/asr-host/build.sh /opt/transcribe.cpp/build-cpu` |
+| `ASR host exited (1)` on start | the GGUF path is wrong or unreadable; check `REPARTEE_ASR_GGUF` |
 | short or missing transcript | chunk too long; keep `REPARTEE_ASR_CHUNK_SECONDS` at 35 |
 | lexical-only UI | embeddings server or Granite GGUF missing |
 | serial permission denied | add user to `dialout` |

@@ -1,0 +1,14 @@
+# Build context filter for the devcontainer image only. There is no production
+# image; see README "Development: everything runs in the VS Code devcontainer".
+#
+# .devcontainer/devcontainer.json sets "context": "..", so the context is the
+# repository root. The image copies exactly one path out of it,
+# native/asr-host, so everything else is excluded to keep the context small:
+# models/ and data/ alone are several GB.
+*
+!native/
+native/*
+!native/asr-host/
+native/asr-host/*
+!native/asr-host/main.c
+!native/asr-host/build.sh

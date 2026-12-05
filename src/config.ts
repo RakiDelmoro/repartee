@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 function env(name: string, fallback: string): string {
@@ -36,23 +36,19 @@ export const config = {
   inferenceUrl: env("REPARTEE_INFERENCE_URL", "http://127.0.0.1:8080/v1"),
   inferenceModel: env("REPARTEE_INFERENCE_MODEL", "LFM3-Omni-2B"),
   language: env("REPARTEE_STT_LANGUAGE", "English"),
-  /** transcribe.cpp CLI; CPU build is the fallback when no CUDA build exists. */
-  asrBinary: env(
-    "REPARTEE_ASR_BINARY",
-    existsSync(join(HOME, "vendor", "transcribe.cpp", "build-cuda", "bin", "transcribe-cli"))
-      ? join(HOME, "vendor", "transcribe.cpp", "build-cuda", "bin", "transcribe-cli")
-      : join(HOME, "vendor", "transcribe.cpp", "build", "bin", "transcribe-cli"),
-  ),
+  /** transcribe.cpp build tree; the resident host binary is built from it. */
+  asrBinary: env("REPARTEE_ASR_BINARY", "/opt/asr-host/repartee-asr-host"),
   asrModel: resolve(
     env(
       "REPARTEE_ASR_GGUF",
       join(HOME, "models", "cohere-transcribe-03-2026-Q8_0.gguf"),
     ),
   ),
-  asrBackend: env("REPARTEE_ASR_BACKEND", "auto"),
   /** Cohere Transcribe is validated on ~35 s clips; longer input loops. */
   asrChunkSeconds: numberEnv("REPARTEE_ASR_CHUNK_SECONDS", 35),
   asrTimeoutMs: numberEnv("REPARTEE_ASR_TIMEOUT_MS", 3_600_000),
+  /** CPU threads for the ASR host; 0 lets the library pick. */
+  asrThreads: numberEnv("REPARTEE_ASR_THREADS", 0),
   /** Cohere Transcribe takes an ISO code; the env var stays in English. */
   asrLanguage: env("REPARTEE_ASR_LANGUAGE", "en"),
   summaryEnabled: boolEnv("REPARTEE_SUMMARY", true),

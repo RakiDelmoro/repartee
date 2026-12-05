@@ -131,7 +131,7 @@ function serialPresent(path: string): boolean {
   return existsSync(path);
 }
 
-/** transcribe-cli and the ASR GGUF are both required before the worker runs. */
+/** The ASR host binary and the ASR GGUF are both required before the worker runs. */
 export function asrPresent(): boolean {
   const missing = [config.asrBinary, config.asrModel].filter(
     (path) => !existsSync(path),

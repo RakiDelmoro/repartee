@@ -1,6 +1,9 @@
 {
     "name": "Repartee Development Container",
-    "build": { "dockerfile": "Dockerfile" },
+    // The image copies native/asr-host, which lives outside this folder, so the
+    // build context has to be the repository root. .dockerignore keeps it to
+    // that one directory.
+    "build": { "dockerfile": "Dockerfile", "context": ".." },
     "runArgs": [
         "--gpus=all",
         // The XIAO's USB CDC node (ttyACM, major 166) lives in Docker Desktop's

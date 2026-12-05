@@ -97,6 +97,8 @@ async function worker(args: string[]): Promise<void> {
     },
     onStored,
   });
+  // The resident host holds ~2.4 GB; never leave it behind in a one-shot run.
+  await asr.close();
 }
 
 async function serve(args: string[]): Promise<void> {
@@ -255,16 +257,20 @@ async function main(): Promise<void> {
     ensureDirs();
     const asr = new CohereTranscriber();
     const inference = new InferenceClient();
-    const row = await processRecording(
-      resolve(audio),
-      {
-        transcribe: (path) => asr.transcribe(path),
-        summarize: (text) => inference.summarize(text),
-      },
-      resolve(text(parsed.values["knowledge-base"], config.knowledgeBaseDir)),
-      { force: flag(parsed.values.force) },
-    );
-    print(row);
+    try {
+      const row = await processRecording(
+        resolve(audio),
+        {
+          transcribe: (path) => asr.transcribe(path),
+          summarize: (text) => inference.summarize(text),
+        },
+        resolve(text(parsed.values["knowledge-base"], config.knowledgeBaseDir)),
+        { force: flag(parsed.values.force) },
+      );
+      print(row);
+    } finally {
+      await asr.close();
+    }
     return;
   }
   if (command === "transcribe") {
@@ -278,13 +284,17 @@ async function main(): Promise<void> {
     const client = new CohereTranscriber({
       language: text(parsed.values.language, config.asrLanguage),
     });
-    const transcript = await client.transcribe(resolve(audio));
-    const payload = flag(parsed.values.json)
-      ? JSON.stringify(transcript, null, 2)
-      : transcript.text;
-    const out = text(parsed.values.out, "");
-    if (out) await Bun.write(resolve(out), `${payload}\n`);
-    else console.log(payload);
+    try {
+      const transcript = await client.transcribe(resolve(audio));
+      const payload = flag(parsed.values.json)
+        ? JSON.stringify(transcript, null, 2)
+        : transcript.text;
+      const out = text(parsed.values.out, "");
+      if (out) await Bun.write(resolve(out), `${payload}\n`);
+      else console.log(payload);
+    } finally {
+      await client.close();
+    }
     return;
   }
 
