@@ -71,14 +71,10 @@ async function worker(args: string[]): Promise<void> {
   // Indexing one new conversation must not depend on the archive's size, so
   // ingest that entry alone. `bun run index` stays the full repair path.
   const onStored = async (entry: EntryRow): Promise<void> => {
-    try {
-      await index.ingest(entry.path, { embedder });
-    } catch (error) {
-      log.warn(`index update failed for ${entry.id}`, error);
-    }
+    await index.ingest(entry.path, { embedder });
   };
   if (!index.exists()) {
-    log.warn(`no search index at ${index.path}; run \`bun run index\` once`);
+    throw new Error(`no search index at ${index.path}; run \`bun run index\` once`);
   }
   await runWorker({
     root,
@@ -93,7 +89,16 @@ async function worker(args: string[]): Promise<void> {
         );
         return false;
       }
-      return inference.health();
+      // Both GPU servers gate the pipeline: the worker summarizes with omni
+      // and embeds with granite, so a conversation is only stored once both
+      // are answering.
+      const [llm, embeddings] = await Promise.all([
+        inference.health(),
+        embedder.health(),
+      ]);
+      if (!llm) log.warn(`language model unavailable at ${inference.url}`);
+      if (!embeddings) log.warn(`embeddings unavailable at ${embedder.url}`);
+      return llm && embeddings;
     },
     onStored,
   });
@@ -105,17 +110,25 @@ async function serve(args: string[]): Promise<void> {
   const parsed = valuesOf(args, {
     index: { type: "string" },
     "knowledge-base": { type: "string" },
-    "lexical-only": { type: "boolean" },
-    "template-only": { type: "boolean" },
   });
   const root = resolve(text(parsed.values["knowledge-base"], config.knowledgeBaseDir));
   const indexPath = resolve(text(parsed.values.index, config.indexPath));
-  const embedder = flag(parsed.values["lexical-only"]) ? null : new EmbeddingClient();
-  const answerer = flag(parsed.values["template-only"]) ? null : new InferenceClient();
-  if (answerer && !(await answerer.health())) {
-    log.warn(
-      `no language model at ${answerer.url}; answers will be quote-only. ` +
-        "Run `bun run dev:web` to start inference, worker, and UI together.",
+  const embedder = new EmbeddingClient();
+  const answerer = new InferenceClient();
+  // Fail at startup rather than per request: a UI that answers "model
+  // unavailable" on every query is harder to diagnose than a refusal to start.
+  const [llm, embeddings] = await Promise.all([
+    answerer.health(),
+    embedder.health(),
+  ]);
+  if (!llm) {
+    throw new Error(
+      `no language model at ${answerer.url}; start it with \`bun run dev:web\``,
+    );
+  }
+  if (!embeddings) {
+    throw new Error(
+      `no embeddings server at ${embedder.url}; start it with \`bun run dev:web\``,
     );
   }
   const service = new SearchService({
@@ -133,22 +146,20 @@ async function indexCommand(args: string[]): Promise<void> {
     "knowledge-base": { type: "string" },
     index: { type: "string" },
     rebuild: { type: "boolean" },
-    "lexical-only": { type: "boolean" },
   });
   const root = resolve(text(parsed.values["knowledge-base"], config.knowledgeBaseDir));
   const indexPath = resolve(text(parsed.values.index, config.indexPath));
-  const embedder = flag(parsed.values["lexical-only"]) ? null : new EmbeddingClient();
-  const available = embedder ? await embedder.health() : false;
-  if (embedder && !available) {
-    log.warn(
-      `embeddings server unavailable at ${embedder.url}; building lexical index only`,
+  const embedder = new EmbeddingClient();
+  if (!(await embedder.health())) {
+    throw new Error(
+      `no embeddings server at ${embedder.url}; an index without vectors is not searchable`,
     );
   }
   const index = new Index(indexPath);
   try {
     print(
       await index.build(root, {
-        embedder: available ? embedder : null,
+        embedder,
         rebuild: flag(parsed.values.rebuild),
       }),
     );
@@ -162,28 +173,18 @@ async function searchCommand(args: string[]): Promise<void> {
   const parsed = valuesOf(args, {
     limit: { type: "string" },
     exact: { type: "boolean" },
-    "lexical-only": { type: "boolean" },
     start: { type: "string" },
     end: { type: "string" },
     index: { type: "string" },
-    "knowledge-base": { type: "string" },
   });
   const query = parsed.positionals.join(" ").trim();
   if (!query) throw new Error("search needs a query");
   const indexPath = resolve(text(parsed.values.index, config.indexPath));
-  const root = resolve(text(parsed.values["knowledge-base"], config.knowledgeBaseDir));
   const index = new Index(indexPath);
-  if (!index.exists()) {
-    log.warn(`search index missing at ${indexPath}; using Markdown search`);
-    print(knowledgeBase.search(root, query, numberValue(parsed.values.limit, 10)));
-    return;
-  }
-  const embedder = flag(parsed.values["lexical-only"]) ? null : new EmbeddingClient();
   print(
     await index.search(query, {
       limit: numberValue(parsed.values.limit, 10),
-      embedder,
-      lexicalOnly: flag(parsed.values["lexical-only"]),
+      embedder: new EmbeddingClient(),
       exact: flag(parsed.values.exact),
       startDate: text(parsed.values.start, "") || null,
       endDate: text(parsed.values.end, "") || null,

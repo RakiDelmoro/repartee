@@ -85,7 +85,7 @@ async function waitHealthy(spec: ServiceSpec, timeoutMs = 180_000): Promise<bool
   return false;
 }
 
-async function shutdown(): Promise<void> {
+async function shutdown(code = 0): Promise<void> {
   if (stopping) return;
   stopping = true;
   console.log("[dev] stopping services");
@@ -101,7 +101,7 @@ async function shutdown(): Promise<void> {
       ]);
     }),
   );
-  process.exit(0);
+  process.exit(code);
 }
 
 process.once("SIGINT", () => void shutdown());
@@ -115,10 +115,12 @@ if (inference.length) {
   const states = await Promise.all(
     inference.map(async (spec) => [spec.name, await waitHealthy(spec)] as const),
   );
-  for (const [name, healthy] of states) {
-    if (!healthy) {
-      console.error(`[dev] ${name} did not become healthy; continuing without it`);
-    }
+  const unhealthy = states.filter(([, healthy]) => !healthy).map(([name]) => name);
+  if (unhealthy.length) {
+    // Every model is required: starting the UI without them only produces a
+    // service that fails on each request.
+    console.error(`[dev] ${unhealthy.join(", ")} never became healthy; stopping`);
+    await shutdown(1);
   }
 }
 

@@ -105,12 +105,10 @@ export async function processRecording(
 
   const wordCount = text.split(/\s+/).filter(Boolean).length;
   let summary = "";
+  // A stored conversation is either complete or quarantined. Dropping the
+  // summary would leave a half-processed entry that looks finished.
   if (summaryEnabled && wordCount >= MIN_TRANSCRIPT_WORDS) {
-    try {
-      summary = (await transcriber.summarize(text)).trim();
-    } catch (error) {
-      log.error(`${basename(path)}: summarization failed`, error);
-    }
+    summary = (await transcriber.summarize(text)).trim();
   }
 
   const { device, startedAt: parsedStart } = parseFilename(basename(path));
@@ -144,8 +142,7 @@ export async function processRecording(
   }
   log.info(
     `${basename(path)}: ${transcript.durationS.toFixed(1)} s audio, ` +
-      `${text.length} chars, summary ${summary ? "stored" : "unavailable"}, ` +
-      `wrote ${written}`,
+      `${text.length} chars, ${entry.status}, wrote ${written}`,
   );
   const stored = knowledgeBase.get(root, sessionId);
   if (!stored) throw new Error(`could not read stored entry ${sessionId}`);
@@ -198,15 +195,18 @@ export async function processReady(
       const entry = await processRecording(path, transcriber, root, {
         force: options.force,
       });
-      processed += 1;
+      // Indexing inside the same try means an embed failure quarantines the
+      // recording too. A stored conversation the index cannot see is the
+      // silent half-state this pipeline must not produce.
       await options.onStored?.(entry);
+      processed += 1;
     } catch (error) {
       if (
         error instanceof InferenceUnavailableError ||
         error instanceof AsrUnavailableError
       ) {
         log.warn(
-          `inference unavailable; leaving ${basename(path)} queued: ${error.message}`,
+          `model unavailable; leaving ${basename(path)} queued: ${error.message}`,
         );
         return processed;
       }

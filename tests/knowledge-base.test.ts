@@ -64,27 +64,6 @@ describe("knowledge base", () => {
     expect(replaced.summary).toBe("New summary.");
   });
 
-  test("searches summaries and transcripts case-insensitively", () => {
-    const root = tempRoot();
-    knowledgeBase.write(root, entry());
-    knowledgeBase.write(
-      root,
-      entry({
-        id: "20261129-090000-rep01",
-        startedAt: "2026-11-29T09:00:00",
-        summary: "Holiday memories.",
-        transcript: "The cat slept.",
-      }),
-    );
-    const byTranscript = knowledgeBase.search(root, "VISA");
-    const bySummary = knowledgeBase.search(root, "holiday");
-    expect(byTranscript.map((row) => row.id)).toEqual([
-      "20261128-120000-rep01",
-    ]);
-    expect(byTranscript[0]!.snippet?.toLowerCase()).toContain("visa");
-    expect(bySummary.map((row) => row.id)).toEqual(["20261129-090000-rep01"]);
-  });
-
   test("recent orders by start time and respects the limit", () => {
     const root = tempRoot();
     knowledgeBase.write(root, entry());

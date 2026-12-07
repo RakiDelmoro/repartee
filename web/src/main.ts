@@ -52,7 +52,6 @@ type AnswerPayload = {
   answer: string;
   sources: Hit[];
   sessions: string[];
-  mode?: "llm" | "template";
 };
 
 type Turn =
@@ -529,12 +528,11 @@ clearRange.addEventListener("click", clearDateRange);
 async function checkHealth() {
   try {
     const response = await fetch("/health");
-    const data = await response.json();
+    if (!response.ok) throw new Error(`health ${response.status}`);
+    await response.json();
     status.classList.remove("bad");
     status.classList.add("ok");
-    statusText.textContent = data.semantic
-      ? "semantic + lexical online"
-      : "lexical only";
+    statusText.textContent = "semantic + lexical online";
   } catch {
     status.classList.remove("ok");
     status.classList.add("bad");
@@ -582,16 +580,6 @@ function renderAnswer(wrapper: HTMLDivElement, payload: AnswerPayload) {
   bubble.className = "bubble";
   bubble.textContent = payload.answer;
   wrapper.appendChild(bubble);
-  // Outside the collapsed <details>: a quote-only answer looks like a real one,
-  // so the reason has to be visible without expanding anything.
-  if (payload.mode === "template") {
-    const note = document.createElement("div");
-    note.className = "answer-note";
-    note.textContent =
-      "Quote-only answer: the language model was unavailable. " +
-      "Start it with `bun run dev:web` for written answers.";
-    wrapper.appendChild(note);
-  }
   if (!payload.sources.length) return;
   const details = document.createElement("details");
   details.className = "source-details";
@@ -731,7 +719,17 @@ async function submitQuery(event: Event) {
         end: activeRange.end,
       }),
     });
-    if (!response.ok) throw new Error(`ask ${response.status}`);
+    if (!response.ok) {
+      // A 503 means the model is down; saying so beats "ask 503".
+      const body = (await response.json().catch(() => null)) as
+        | { error?: string; detail?: string }
+        | null;
+      throw new Error(
+        response.status === 503
+          ? `model unavailable: ${body?.detail ?? "start the models with \`bun run dev\`"}`
+          : `ask ${response.status}`,
+      );
+    }
     const payload: AnswerPayload = await response.json();
     const assistantTurn: Turn = { role: "assistant", payload };
     turns.push(assistantTurn);
@@ -744,7 +742,7 @@ async function submitQuery(event: Event) {
     responseBox.innerHTML = "";
     const failed = document.createElement("div");
     failed.className = "bubble";
-    failed.textContent = `Search failed: ${String(error)}`;
+    failed.textContent = `Search failed: ${error instanceof Error ? error.message : String(error)}`;
     responseBox.appendChild(failed);
   }
 }

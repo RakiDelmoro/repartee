@@ -229,32 +229,6 @@ export function recent(root: string, limit = 20): EntryRow[] {
     .slice(0, limit);
 }
 
-function snippet(text: string, query: string, width = 60): string {
-  const index = text.toLowerCase().indexOf(query.toLowerCase());
-  if (index < 0) return "";
-  const start = Math.max(0, index - width);
-  const end = Math.min(text.length, index + query.length + width);
-  const prefix = start ? "…" : "";
-  const suffix = end < text.length ? "…" : "";
-  return `${prefix}${text.slice(start, end).replace(/\s+/g, " ").trim()}${suffix}`;
-}
-
-/** Simple substring search used when the hybrid index is absent. */
-export function search(root: string, query: string, limit = 20): EntryRow[] {
-  const needle = query.trim();
-  if (!needle) return [];
-  const rows: EntryRow[] = [];
-  for (const { path, entry } of walk(root)) {
-    const hit = snippet(entry.summary, needle) || snippet(entry.transcript, needle);
-    if (!hit) continue;
-    const row = entryRow(entry, path);
-    row.snippet = hit;
-    rows.push(row);
-    if (rows.length >= limit) break;
-  }
-  return rows;
-}
-
 export function get(root: string, sessionId: string): EntryRow | null {
   const path = find(root, sessionId);
   if (!path) return null;

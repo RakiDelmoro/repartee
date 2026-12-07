@@ -43,7 +43,6 @@ export interface EntryRow {
   path: string;
   summary: string;
   transcript?: string;
-  snippet?: string;
 }
 
 export interface SearchHit {

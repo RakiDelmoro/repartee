@@ -19,6 +19,17 @@ export const ANSWER_PROMPT =
   "excerpts do not answer the question, say so plainly. Do not invent " +
   "details, names, or numbers. Answer in a few sentences.";
 
+/**
+ * Exact-words mode still writes the answer with the model: the retrieval arm
+ * is narrowed to the phrase, but the answer must not silently drop to a
+ * non-AI path.
+ */
+export const EXACT_ANSWER_PROMPT =
+  "The user searched for an exact phrase. Quote that phrase verbatim from the " +
+  "numbered excerpts, cite the excerpt as [1], [2], and add at most one " +
+  "sentence of surrounding context. Do not paraphrase, do not invent details, " +
+  "names, or numbers. If the phrase is absent from the excerpts, say so plainly.";
+
 export class InferenceUnavailableError extends Error {
   constructor(message: string) {
     super(message);
@@ -174,11 +185,18 @@ export class InferenceClient {
     return partials.length ? this.summaryOnce(partials.join("\n\n")) : "";
   }
 
-  async ask(question: string, blocks: AnswerBlock[]): Promise<string> {
+  async ask(
+    question: string,
+    blocks: AnswerBlock[],
+    exact = false,
+  ): Promise<string> {
     if (!blocks.length) return "";
     return this.generate(
       [
-        { role: "system", content: ANSWER_PROMPT },
+        {
+          role: "system",
+          content: exact ? EXACT_ANSWER_PROMPT : ANSWER_PROMPT,
+        },
         {
           role: "user",
           content:
@@ -200,7 +218,11 @@ export interface AnswerBlock {
 
 /** Model that turns retrieved excerpts into a written answer. */
 export interface Answerer {
-  ask(question: string, blocks: AnswerBlock[]): Promise<string>;
+  ask(
+    question: string,
+    blocks: AnswerBlock[],
+    exact?: boolean,
+  ): Promise<string>;
 }
 
 function hitLabel(hit: SearchHit): string {

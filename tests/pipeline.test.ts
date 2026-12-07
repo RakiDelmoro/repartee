@@ -140,16 +140,16 @@ describe("pipeline", () => {
     expect(() => readFileSync(errorPath(path))).toThrow();
   });
 
-  test("keeps the transcript when summarization fails", async () => {
+  test("quarantines the recording when summarization fails", async () => {
     const root = tempRoot();
     const recordings = join(root, "recordings");
     const path = recording(recordings);
     writeFileSync(donePath(path), "done\n");
     await processReady(join(root, "kb"), new FailingSummary(), recordings);
-    const entry = knowledgeBase.get(join(root, "kb"), "20261128-120000-rep01");
-    expect(entry?.transcript).toBe("We discussed the visa paperwork.");
-    expect(entry?.summary).toBe("");
-    expect(entry?.status).toBe("transcribed");
+    // A conversation is stored complete or not at all: half an entry that
+    // looks finished is the state this pipeline must not produce.
+    expect(knowledgeBase.get(join(root, "kb"), "20261128-120000-rep01")).toBeNull();
+    expect(() => readFileSync(errorPath(path))).not.toThrow();
   });
 
   test("flags short transcripts and quarantines empty ones", async () => {

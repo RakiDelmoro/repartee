@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 
 import * as knowledgeBase from "../src/knowledge-base.ts";
@@ -13,7 +14,7 @@ import {
   topK,
   type EmbeddingSource,
 } from "../src/search.ts";
-import { composeAnswer, SearchService } from "../src/api.ts";
+import { SearchService } from "../src/api.ts";
 import {
   answerBlocks,
   formatAnswerBlocks,
@@ -188,17 +189,15 @@ describe("hybrid index", () => {
     expect(Number(stats.chunks)).toBeGreaterThanOrEqual(2);
     expect(stats.embedded_chunks).toBe(stats.chunks);
 
-    const exact = await index.search("PHP 6,000", { exact: true });
+    const exact = await index.search("PHP 6,000", { embedder, exact: true });
     const hybrid = await index.search("where did we discuss anchoring?", {
       embedder,
     });
-    const lexicalOnly = await index.search("rebar", { lexicalOnly: true });
 
     expect(exact[0]!.id).toBe("rebar-session");
-    expect(exact[0]!.matched_by).toBe("lexical");
+    expect(exact[0]!.matched_by).toContain("lexical");
     expect(hybrid[0]!.id).toBe("anchor-session");
     expect(hybrid[0]!.matched_by).toContain("semantic");
-    expect(lexicalOnly[0]!.id).toBe("rebar-session");
 
     const neural = await index.neural();
     expect(new Set(neural.nodes.map((node) => node.id))).toEqual(
@@ -214,6 +213,7 @@ describe("hybrid index", () => {
     });
     expect(scoped.nodes.map((node) => node.id)).toEqual(["rebar-session"]);
     const scopedExact = await index.search("rebar", {
+      embedder,
       exact: true,
       startDate: "2026-11-29",
       endDate: "2026-11-29",
@@ -246,13 +246,13 @@ describe("hybrid index", () => {
     );
     const updated = await index.build(root, { embedder });
     expect(updated.updated_sessions).toBe(1);
-    const rows = await index.search("holiday", { exact: true });
+    const rows = await index.search("holiday", { embedder, exact: true });
     expect(rows[0]!.id).toBe("session-1");
 
     rmSync(path);
     const removed = await index.build(root, { embedder });
     expect(removed.removed_sessions).toBe(1);
-    expect(await index.search("holiday", { exact: true })).toEqual([]);
+    expect(await index.search("holiday", { embedder, exact: true })).toEqual([]);
   });
 
   test("ingest indexes one new entry without walking the archive", async () => {
@@ -289,11 +289,13 @@ describe("hybrid index", () => {
     expect(semantic[0]!.id).toBe("session-2");
     expect(semantic[0]!.matched_by).toContain("semantic");
     const scoped = await reader.search("rebar", {
+      embedder,
       exact: true,
       startDate: "2026-11-30",
       endDate: "2026-11-30",
     });
-    expect(scoped).toEqual([]);
+    // session-2 is the only conversation in range, so no row may name session-1.
+    expect(scoped.map((row) => row.id)).not.toContain("session-1");
   });
 
   test("keeps the best scores when more chunks match than the limit", async () => {
@@ -350,9 +352,26 @@ describe("hybrid index", () => {
       entry("session-1", { summary: "Anchoring.", transcript: "We anchored." }),
     );
     const index = new Index(join(tempRoot(), "kb.sqlite"));
-    const stats = await index.ingest(path, { embedder });
-    expect(stats.skipped).toBe("missing index");
+    expect(index.ingest(path, { embedder })).rejects.toThrow(
+      /run `bun run index` first/,
+    );
     expect(index.exists()).toBe(false);
+  });
+
+  test("search refuses an index that has no embeddings", async () => {
+    const root = join(tempRoot(), "knowledge-base");
+    const embedder = new FakeEmbedder();
+    knowledgeBase.write(
+      root,
+      entry("session-1", { summary: "Anchoring.", transcript: "We anchored." }),
+    );
+    const index = new Index(join(tempRoot(), "kb.sqlite"));
+    await index.build(root, { embedder });
+    // The state a worker leaves behind when it stores text but cannot embed.
+    new Database(index.path).query("DELETE FROM vectors").run();
+    expect(index.search("anchoring", { embedder })).rejects.toThrow(
+      /has no embeddings/,
+    );
   });
 
   test("re-embeds when the vector file is lost", async () => {
@@ -376,56 +395,6 @@ describe("hybrid index", () => {
     });
     expect(hits[0]!.id).toBe("session-1");
     expect(hits[0]!.matched_by).toContain("semantic");
-  });
-});
-
-describe("answer composition", () => {
-  function hit(overrides: Partial<SearchHit>): SearchHit {
-    return {
-      id: "s1",
-      path: null,
-      device: null,
-      started_at: "2026-11-28T07:11:47",
-      duration_s: 10,
-      kind: "transcript",
-      seq: 0,
-      segment_id: 1,
-      start_s: null,
-      end_s: null,
-      snippet: "",
-      text: "Another conversation.",
-      score: 1,
-      matched_by: "lexical",
-      ...overrides,
-    };
-  }
-
-  test("chooses the relevant sentence", () => {
-    const rows = [
-      hit({
-        text:
-          "- Cost/effort: 50 m of I-beam and 200 bolts.\n" +
-          "- Conclusion: anchoring prefab steel to concrete is hard; " +
-          "use the existing bottom-floor column.",
-      }),
-      hit({ id: "s2", text: "Another conversation." }),
-    ];
-    const answer = composeAnswer(
-      "where did we discuss anchoring prefab steel?",
-      rows,
-    );
-    expect(answer).toContain("existing bottom-floor column");
-    expect(answer).not.toContain("Cost/effort");
-    expect(answer).toContain("1 other conversation");
-  });
-
-  test("exact mode prefers the phrase", () => {
-    const rows = [
-      hit({ text: "The rebar finder costs PHP 6,000. Other text." }),
-    ];
-    const answer = composeAnswer("PHP 6,000", rows, true);
-    expect(answer).toContain("PHP 6,000");
-    expect(answer.startsWith("I found the exact term")).toBe(true);
   });
 });
 
@@ -484,17 +453,22 @@ describe("answer blocks", () => {
 
 describe("ask with a language model", () => {
   class FakeAnswerer implements Answerer {
-    calls: Array<{ question: string; blocks: AnswerBlock[] }> = [];
+    calls: Array<{ question: string; blocks: AnswerBlock[]; exact: boolean }> =
+      [];
 
     constructor(private readonly behaviour: () => Promise<string>) {}
 
-    async ask(question: string, blocks: AnswerBlock[]): Promise<string> {
-      this.calls.push({ question, blocks });
+    async ask(
+      question: string,
+      blocks: AnswerBlock[],
+      exact = false,
+    ): Promise<string> {
+      this.calls.push({ question, blocks, exact });
       return this.behaviour();
     }
   }
 
-  async function service(answerer: Answerer | null): Promise<SearchService> {
+  async function service(answerer: Answerer): Promise<SearchService> {
     const root = join(tempRoot(), "knowledge-base");
     knowledgeBase.write(
       root,
@@ -507,7 +481,7 @@ describe("ask with a language model", () => {
     const built = new SearchService({
       indexPath: join(tempRoot(), "kb.sqlite"),
       knowledgeBaseDir: root,
-      embedder: null,
+      embedder: new FakeEmbedder(),
       answerer,
     });
     await built.initialize();
@@ -533,48 +507,58 @@ describe("ask with a language model", () => {
     expect(result.sessions).toEqual(["anchor-session"]);
   });
 
-  test("falls back to the template when the model fails", async () => {
+  test("fails the request when the model fails", async () => {
     const answerer = new FakeAnswerer(async () => {
       throw new Error("llama-server down");
     });
-    const result = await (await service(answerer)).answer({
-      query: "how did we anchor the strap?",
-    });
-
-    expect(result.mode).toBe("template");
-    expect(result.answer).toBe(
-      composeAnswer("how did we anchor the strap?", result.sources),
-    );
+    const service_ = await service(answerer);
+    expect(
+      service_.answer({ query: "how did we anchor the strap?" }),
+    ).rejects.toThrow("llama-server down");
   });
 
-  test("falls back to the template when the model returns nothing", async () => {
+  test("fails the request when the model returns nothing", async () => {
     const answerer = new FakeAnswerer(async () => "   ");
-    const result = await (await service(answerer)).answer({
-      query: "how did we anchor the strap?",
-    });
-
-    expect(result.mode).toBe("template");
-    expect(result.answer).toContain("strongest match");
+    const service_ = await service(answerer);
+    expect(
+      service_.answer({ query: "how did we anchor the strap?" }),
+    ).rejects.toThrow(/returned no answer/);
   });
 
-  test("exact mode still quotes instead of asking the model", async () => {
-    const answerer = new FakeAnswerer(async () => "should not be used");
+  test("exact mode still asks the model, with the exact prompt", async () => {
+    const answerer = new FakeAnswerer(async () => 'You said "washer" [1].');
     const result = await (await service(answerer)).answer({
       query: "washer",
       exact: true,
     });
 
-    expect(result.mode).toBe("template");
-    expect(answerer.calls).toHaveLength(0);
-    expect(result.answer.startsWith("I found the exact term")).toBe(true);
+    expect(result.mode).toBe("llm");
+    expect(answerer.calls).toHaveLength(1);
+    expect(answerer.calls[0]!.exact).toBe(true);
+    expect(result.answer).toBe('You said "washer" [1].');
   });
 
-  test("without an answerer the service still answers from the template", async () => {
-    const result = await (await service(null)).answer({
+  test("answers without excerpts when nothing is retrieved", async () => {
+    const answerer = new FakeAnswerer(async () => "should not be used");
+    const service_ = await service(answerer);
+    // No conversation exists at all, so retrieval cannot produce an excerpt.
+    const empty = new SearchService({
+      indexPath: join(tempRoot(), "kb.sqlite"),
+      knowledgeBaseDir: join(tempRoot(), "empty"),
+      embedder: new FakeEmbedder(),
+      answerer,
+    });
+    await empty.initialize();
+    const result = await empty.answer({
       query: "how did we anchor the strap?",
     });
 
-    expect(result.mode).toBe("template");
-    expect(result.sources.length).toBeGreaterThan(0);
+    expect(result.sources).toEqual([]);
+    expect(result.answer).toContain("could not find that");
+    expect(answerer.calls).toHaveLength(0);
+    // The populated service still reaches the model for the same question.
+    const hit = await service_.answer({ query: "how did we anchor the strap?" });
+    expect(answerer.calls).toHaveLength(1);
+    expect(hit.sources.length).toBeGreaterThan(0);
   });
 });

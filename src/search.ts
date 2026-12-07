@@ -631,10 +631,10 @@ export class Index {
 
   async build(
     root: string,
-    options: { embedder?: EmbeddingSource | null; rebuild?: boolean } = {},
+    options: { embedder: EmbeddingSource; rebuild?: boolean },
   ): Promise<Record<string, unknown>> {
     const started = performance.now();
-    const embedder = options.embedder ?? null;
+    const embedder = options.embedder;
     let rebuild = options.rebuild ?? false;
     const db = this.connect();
     try {
@@ -648,11 +648,7 @@ export class Index {
         log.info("chunker changed; rebuilding");
         rebuild = true;
       }
-      if (
-        embedder &&
-        meta.embedding_model &&
-        meta.embedding_model !== embedder.name
-      ) {
+      if (meta.embedding_model && meta.embedding_model !== embedder.name) {
         log.info("embedding model changed; rebuilding all embeddings");
         rebuild = true;
       }
@@ -696,13 +692,10 @@ export class Index {
         }
       }).immediate();
 
-      let embedded = 0;
       let dim = Number(meta.embedding_dim ?? 0);
-      if (embedder) {
-        const filled = await this.embedMissing(db, embedder, dim);
-        embedded = filled.embedded;
-        dim = filled.dim;
-      }
+      const filled = await this.embedMissing(db, embedder, dim);
+      const embedded = filled.embedded;
+      dim = filled.dim;
 
       const sessions = db
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM sessions")
@@ -710,11 +703,25 @@ export class Index {
       const chunks = db
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM segments")
         .get()!.count;
+      // A chunk without a vector is invisible to semantic search, so an index
+      // that cannot answer for every chunk must not report itself as built.
+      const unembedded = db
+        .query<{ count: number }, []>(
+          `SELECT COUNT(*) AS count FROM segments s
+           LEFT JOIN vectors v ON v.segment_id = s.id
+           WHERE v.segment_id IS NULL`,
+        )
+        .get()!.count;
+      if (unembedded) {
+        throw new Error(
+          `${unembedded} of ${chunks} chunks have no vector; the index would be incomplete`,
+        );
+      }
 
       this.writeMeta(db, {
         schema: String(SCHEMA_VERSION),
         chunker: String(CHUNKER_VERSION),
-        embedding_model: embedder?.name ?? meta.embedding_model ?? "",
+        embedding_model: embedder.name,
         embedding_dim: dim ? String(dim) : meta.embedding_dim ?? "",
         built_at: new Date().toISOString(),
         sessions: String(sessions),
@@ -742,15 +749,14 @@ export class Index {
    */
   async ingest(
     path: string,
-    options: { embedder?: EmbeddingSource | null } = {},
+    options: { embedder: EmbeddingSource },
   ): Promise<Record<string, unknown>> {
     const started = performance.now();
-    const embedder = options.embedder ?? null;
+    const embedder = options.embedder;
     // Ingesting into an index that was never built would leave every earlier
     // conversation unsearchable while looking healthy, so refuse instead.
     if (!this.exists()) {
-      log.warn(`no search index at ${this.path}; run \`bun run index\` first`);
-      return { index: this.path, skipped: "missing index" };
+      throw new Error(`no search index at ${this.path}; run \`bun run index\` first`);
     }
     const entry = knowledgeBase.read(path);
     const db = this.connect();
@@ -761,12 +767,13 @@ export class Index {
         (meta.schema && meta.schema !== String(SCHEMA_VERSION)) ||
         (meta.chunker && meta.chunker !== String(CHUNKER_VERSION))
       ) {
-        log.warn("index is stale; run `bun run index` to rebuild before ingesting");
-        return { index: this.path, skipped: "stale index" };
+        throw new Error(
+          `search index at ${this.path} is stale; run \`bun run index\` to rebuild`,
+        );
       }
 
       let dim = Number(meta.embedding_dim ?? 0);
-      if (embedder && meta.embedding_model && meta.embedding_model !== embedder.name) {
+      if (meta.embedding_model && meta.embedding_model !== embedder.name) {
         log.warn(
           `embedding model changed to ${embedder.name}; dropping stale vectors, ` +
             "run `bun run index` to re-embed every conversation",
@@ -785,17 +792,19 @@ export class Index {
         .transaction(() => this.storeSession(db, path, entry))
         .immediate();
 
-      let embedded = 0;
-      if (embedder) {
-        const filled = await this.embedMissing(db, embedder, dim, entry.id);
-        embedded = filled.embedded;
-        dim = filled.dim;
+      const filled = await this.embedMissing(db, embedder, dim, entry.id);
+      const embedded = filled.embedded;
+      dim = filled.dim;
+      if (embedded !== segmentIds.length) {
+        throw new Error(
+          `embedded ${embedded} of ${segmentIds.length} chunks for ${entry.id}`,
+        );
       }
 
       this.writeMeta(db, {
         schema: String(SCHEMA_VERSION),
         chunker: String(CHUNKER_VERSION),
-        embedding_model: embedder?.name ?? meta.embedding_model ?? "",
+        embedding_model: embedder.name,
         embedding_dim: dim ? String(dim) : meta.embedding_dim ?? "",
         built_at: new Date().toISOString(),
       });
@@ -865,7 +874,7 @@ export class Index {
     return { embedded, dim: current };
   }
 
-  private hasEmbeddings(db: Database): boolean {
+  private hasVectors(db: Database): boolean {
     return (
       db
         .query<{ one: number }, []>("SELECT 1 AS one FROM vectors LIMIT 1")
@@ -937,8 +946,9 @@ export class Index {
     const dim = queryVector.length;
     const all = this.vectors.load(dim);
     if (!all || all.length < (ids[ids.length - 1]!.slot + 1) * dim) {
-      log.warn("vector store is missing or truncated; run `bun run index`");
-      return [];
+      throw new Error(
+        `vector store ${this.vectors.path} is missing or truncated; run \`bun run index\``,
+      );
     }
 
     const scores = new Float32Array(ids.length);
@@ -969,47 +979,51 @@ export class Index {
     query: string,
     options: {
       limit?: number;
-      embedder?: EmbeddingSource | null;
-      lexicalOnly?: boolean;
+      embedder: EmbeddingSource;
       exact?: boolean;
       startDate?: string | null;
       endDate?: string | null;
-    } = {},
+    },
   ): Promise<SearchHit[]> {
     const text = query.trim();
     if (!text) return [];
     if (!this.exists()) {
       throw new Error(`search index missing: ${this.path}; run \`bun run index\``);
     }
+    const embedder = options.embedder;
     const limit = Math.max(1, Math.min(50, options.limit ?? 10));
     const db = this.connect();
     try {
-      const lexical = this.lexical(db, text, options.startDate, options.endDate);
       const meta = this.meta(db);
-      const semanticEmbedder =
-        options.embedder &&
-        (!meta.embedding_model || meta.embedding_model === options.embedder.name)
-          ? options.embedder
-          : null;
-      let semantic: SemanticRow[] = [];
-      if (
-        !options.lexicalOnly &&
-        !options.exact &&
-        semanticEmbedder &&
-        this.hasEmbeddings(db)
-      ) {
-        try {
-          semantic = await this.semanticRows(
-            db,
-            text,
-            semanticEmbedder,
-            options.startDate,
-            options.endDate,
-          );
-        } catch (error) {
-          log.warn("semantic search unavailable; using lexical only", error);
-        }
+      // Vectors from another model are not comparable, so they must never be
+      // scored against this query vector.
+      if (meta.embedding_model && meta.embedding_model !== embedder.name) {
+        throw new Error(
+          `index was built with ${meta.embedding_model}, not ${embedder.name}; ` +
+            "run `bun run index` to re-embed",
+        );
       }
+      // A chunk without a vector cannot be scored, so a corpus that lost its
+      // vectors would answer from the lexical arm alone. Only a populated
+      // corpus makes that a failure; an empty index has nothing to miss.
+      const chunks = db
+        .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM segments")
+        .get()!.count;
+      if (chunks > 0 && !this.hasVectors(db)) {
+        throw new Error(
+          `search index at ${this.path} has no embeddings; run \`bun run index\``,
+        );
+      }
+      const lexical = this.lexical(db, text, options.startDate, options.endDate);
+      // Semantic retrieval is part of every query: a keyword-only answer to a
+      // question is a different product, so it must fail rather than pass.
+      const semantic = await this.semanticRows(
+        db,
+        text,
+        embedder,
+        options.startDate,
+        options.endDate,
+      );
       const fused = reciprocalRankFusion(lexical, semantic, {
         lexicalBoost: options.exact ? 2 : 1,
       }).slice(0, limit);
