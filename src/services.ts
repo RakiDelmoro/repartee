@@ -34,10 +34,9 @@ export function inferenceServices(): ServiceSpec[] {
     : (Bun.which("llama-server") ??
       (existsSync(localLlama) ? localLlama : null));
   if (!llama) {
-    console.warn(
-      "[dev] llama-server not found; rebuild the devcontainer or set REPARTEE_LLAMA_SERVER.",
+    throw new Error(
+      "llama-server not found; rebuild the devcontainer or set REPARTEE_LLAMA_SERVER.",
     );
-    return [];
   }
 
   const omni = firstExisting([
@@ -65,6 +64,11 @@ export function inferenceServices(): ServiceSpec[] {
 
   const specs: ServiceSpec[] = [];
   const ngl = env("REPARTEE_NGL", "99");
+  // Granite used to run with llama.cpp's default (-ngl 0, all layers on CPU).
+  // On the GPU it embeds ~30x faster and coexists with Omni on one 8 GB card:
+  // both resident measured 5784 MiB with 2330 MiB free, and a 64-chunk batch
+  // slowed a concurrent Omni completion by 8%.
+  const graniteNgl = env("REPARTEE_GRANITE_NGL", "99");
   if (omni && mmproj) {
     specs.push({
       name: "omni",
@@ -89,8 +93,10 @@ export function inferenceServices(): ServiceSpec[] {
       health: "http://127.0.0.1:8080/health",
     });
   } else {
-    console.warn(
-      "[dev] LFM3-Omni GGUF not found; skipping ASR/summary. " +
+    // Summaries and /api/ask both require the model; there is no answer path
+    // without it.
+    throw new Error(
+      "LFM3-Omni GGUF not found; summaries and answers cannot run. " +
         "Set REPARTEE_OMNI_GGUF and REPARTEE_MMPROJ_GGUF.",
     );
   }
@@ -112,12 +118,15 @@ export function inferenceServices(): ServiceSpec[] {
         "127.0.0.1",
         "--port",
         "8081",
+        "-ngl",
+        graniteNgl,
       ],
       health: "http://127.0.0.1:8081/health",
     });
   } else {
-    console.warn(
-      "[dev] Granite GGUF not found; search will be lexical only. " +
+    // Search embeds every query, so an index without vectors is unusable.
+    throw new Error(
+      "Granite GGUF not found; search cannot run without embeddings. " +
         "Set REPARTEE_EMBEDDING_GGUF.",
     );
   }

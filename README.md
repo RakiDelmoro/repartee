@@ -17,7 +17,8 @@ flowchart LR
 All application code is Bun + TypeScript. Three local models do the work:
 **Cohere Transcribe 03-2026** for speech-to-text (a resident CPU process),
 **LFM3-Omni-2B** for summaries and answers, and **Granite Embedding English R2**
-for search (both `llama-server` processes on the GPU).
+for search (both `llama-server` processes on the GPU). Both GPU models fit on
+one 8 GB card: resident together they measured 5784 MiB with 2330 MiB free.
 
 The recorder firmware is
 [`RakiDelmoro/conversation-recorder`](https://github.com/RakiDelmoro/conversation-recorder).
@@ -190,9 +191,18 @@ it.
 | `bun run worker` | worker only |
 | `bun run web` | API + UI only |
 
+**The ASR host is not in that list.** `dev` does not supervise it: the worker
+spawns `repartee-asr-host` as a child process on the first recording it
+transcribes, keeps it for its lifetime, and respawns it if it crashes. So
+`bun run dev`, `bun run dev:web`, and `bun run worker` all gain an ASR host as
+soon as a recording is transcribed; `bun run transcribe` and `bun run process`
+spawn one and close it on exit. It has no `/health` endpoint and no `[asr]` log
+prefix — its output arrives as `worker: host: …`.
+
 `bun run receiver` alone is enough for capture: it writes WAV files and `.done`
 markers, and needs neither GPU nor models. `bun run dev:web` plus a separate
-`bun run receiver` is the same split in two terminals.
+`bun run receiver` is the same split in two terminals. `bun run worker` alone
+idles until ASR, omni, and granite are all reachable.
 
 ### Device access in the devcontainer
 
@@ -245,11 +255,18 @@ native Linux (no WSL), add the user to `dialout` if permission is denied.
 
 Three models, all local, all downloaded into the workspace `models/` folder:
 
-| Role | Model | File | Size |
-|---|---|---|---|
-| Speech-to-text (ASR) | [Cohere Transcribe 03-2026](https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf), Q8_0 GGUF | `models/cohere-transcribe-03-2026-Q8_0.gguf` | 2.41 GB |
-| Summaries and `/api/ask` | [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF), Q4_K_M + Q8_0 projector | `models/LFM3-Omni-2B-GGUF/…` | 1.10 + 0.51 GB |
-| Search embeddings | [Granite Embedding English R2](https://huggingface.co/mrutkows/granite-embedding-english-r2-GGUF), Q8_0 | `models/granite-embedding-english-r2-GGUF/…` | 0.16 GB |
+| Role | Model | File | Size | Runs on |
+|---|---|---|---|---|
+| Speech-to-text (ASR) | [Cohere Transcribe 03-2026](https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf), Q8_0 GGUF | `models/cohere-transcribe-03-2026-Q8_0.gguf` | 2.41 GB | CPU, worker child |
+| Summaries and `/api/ask` | [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF), Q4_K_M + Q8_0 projector | `models/LFM3-Omni-2B-GGUF/…` | 1.10 + 0.51 GB | GPU, `:8080` |
+| Search embeddings | [Granite Embedding English R2](https://huggingface.co/mrutkows/granite-embedding-english-r2-GGUF), Q8_0 | `models/granite-embedding-english-r2-GGUF/…` | 0.16 GB | GPU, `:8081` |
+
+Both GPU models run on one 8 GB card. Measured on a Quadro RTX 4000 with both
+resident (`-ngl 99` each): 5784 MiB used, 2330 MiB free, and a 64-chunk embed
+batch slowed a concurrent Omni completion by 8%. Granite on the GPU embeds ~30×
+faster than on CPU — 298 ms versus 19,266 ms for 64 chunks — with bit-identical
+vectors, so switching placement does not invalidate an existing index. Set
+`REPARTEE_GRANITE_NGL=0` to put it back on the CPU.
 
 The devcontainer image contains the runtimes — the pinned CUDA 12.8
 `llama-server` and the ASR host binary built from transcribe.cpp. Model weights
@@ -286,6 +303,13 @@ upstream `CohereLabs` repository is gated; the `handy-computer` GGUF is not.
   belongs to Omni and Granite, so transcribing a recording never competes with
   an in-flight query. Measured: ~11 s model load once per process, then ~3.4×
   realtime per recording.
+- **It is a child of the worker, not a `dev.ts` service.** `AsrHost.ensureStarted()`
+  in `src/asr.ts` spawns it lazily on the **first** `transcribe()` call, so it
+  does not appear in `dev`'s startup list and has no `/health` endpoint. Host
+  stderr arrives as `worker: host: …`; a crash logs
+  `ASR host exited (code); the next job will restart it` and the next recording
+  respawns it. `bun run transcribe` and `bun run process` spawn their own host
+  and close it on exit.
 - **Input is 16 kHz mono WAV.** The receiver already writes that format, so the
   worker passes recordings straight through.
 - **Chunking is ours, not the model's.** `src/audio.ts` cuts a recording into
@@ -333,6 +357,21 @@ feeds recordings to the resident ASR host. If either is unavailable, `.done`
 files stay queued. If the worker dies, the models stay warm. The receiver is
 independent of both.
 
+### All three models are required
+
+There is no degraded mode. Every service refuses to start or fails the request
+rather than answering without a model:
+
+| Model | Required by | Without it |
+|---|---|---|
+| Cohere Transcribe | worker | recording stays queued |
+| LFM3-Omni | worker, `serve` | no summary → `.error`; `serve` refuses to start |
+| Granite | `index`, `serve`, worker | `index` and `serve` refuse; worker leaves recordings queued |
+
+`/api/ask` answers with the model or returns `503 model unavailable`. Search
+runs the lexical and semantic arms on every query and throws if the index has
+chunks but no vectors — a half-index is a failure, not a mode.
+
 ## Commands
 
 | Command | Purpose |
@@ -343,14 +382,14 @@ independent of both.
 | `bun run worker` | watch `.done` files |
 | `bun run web` | API + UI |
 | `bun run index` | rebuild/update the hybrid index |
-| `bun run search "..."` | query the index; `--exact`, `--lexical-only` |
+| `bun run search "..."` | query the index; `--exact` |
 | `bun run conversations` | recent conversations |
 | `bun run show <id>` | one conversation with transcript |
 | `bun run process <wav>` | process one file; `--force` replaces |
 | `bun run transcribe <wav>` | transcript only; `--json`, `--language` |
 
-`index` uses the embedding server when available and falls back to lexical
-search. `search` falls back to Markdown search when the index is missing.
+`index` and `serve` need the embeddings server running; `search` needs a built
+index with vectors.
 
 ## Paths
 
@@ -390,6 +429,7 @@ The worker also reads legacy flat `data/recordings/*.wav` files. Audio stays in
 | `REPARTEE_WEB_PORT` | `3000` | web port |
 | `REPARTEE_LLAMA_SERVER` | `llama-server` | dev binary path |
 | `REPARTEE_NGL` | `99` | dev Omni GPU layers; `0` for CPU |
+| `REPARTEE_GRANITE_NGL` | `99` | dev Granite GPU layers; `0` for CPU |
 | `REPARTEE_OMNI_GGUF` | — | Omni GGUF path |
 | `REPARTEE_MMPROJ_GGUF` | — | Omni projector path |
 | `REPARTEE_EMBEDDING_GGUF` | — | Granite GGUF path |
@@ -429,10 +469,13 @@ and XVF3800 I2S firmware.
 | jobs stay queued | `REPARTEE_INFERENCE_URL`; `llama-server /health`; `REPARTEE_ASR_BINARY` and `REPARTEE_ASR_GGUF` exist |
 | `.error` file | `bun run process <wav> --force` |
 | `.error` mentions repetition guard | chunk looped; retry, or lower `REPARTEE_ASR_CHUNK_SECONDS` |
+| `.error` after a summary failure | LFM3-Omni was down; restart it and run `bun run process <wav> --force` |
+| `serve` refuses to start | a model is missing or down; `bun run dev:web` starts both |
+| `503 model unavailable` | LLM or embeddings server died mid-run; check the `[omni]` / `[granite]` log lines |
+| `has no embeddings; run bun run index` | the index has chunks but no vectors; rebuild with granite up |
 | `ASR host not found at …` | rebuild the image, or `bash native/asr-host/build.sh /opt/transcribe.cpp/build-cpu` |
 | `ASR host exited (1)` on start | the GGUF path is wrong or unreadable; check `REPARTEE_ASR_GGUF` |
 | short or missing transcript | chunk too long; keep `REPARTEE_ASR_CHUNK_SECONDS` at 35 |
-| lexical-only UI | embeddings server or Granite GGUF missing |
 | serial permission denied | add user to `dialout` |
 | `/dev/ttyACM0` missing | `usbipd attach --wsl --busid <BUSID>`; then `bash .devcontainer/setup-serial.sh` in the container |
 | `setup-serial.sh` says cannot be opened | `Dev Containers: Rebuild Container` (the `--device-cgroup-rule` is missing) |
