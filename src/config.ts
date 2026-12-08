@@ -32,16 +32,16 @@ export const config = {
   indexPath: resolve(env("REPARTEE_INDEX", join(DATA_DIR, "kb.sqlite"))),
   serialDevice: env("REPARTEE_SERIAL", "/dev/ttyACM0"),
 
-  /** OpenAI-compatible llama-server for LFM3-Omni. */
+  /** OpenAI-compatible llama-server for the LFM3 text model. */
   inferenceUrl: env("REPARTEE_INFERENCE_URL", "http://127.0.0.1:8080/v1"),
-  inferenceModel: env("REPARTEE_INFERENCE_MODEL", "LFM3-Omni-2B"),
+  inferenceModel: env("REPARTEE_INFERENCE_MODEL", "LFM3-1.7B"),
   language: env("REPARTEE_STT_LANGUAGE", "English"),
   /** transcribe.cpp build tree; the resident host binary is built from it. */
   asrBinary: env("REPARTEE_ASR_BINARY", "/opt/asr-host/repartee-asr-host"),
   asrModel: resolve(
     env(
       "REPARTEE_ASR_GGUF",
-      join(HOME, "models", "cohere-transcribe-03-2026-Q8_0.gguf"),
+      join(HOME, "models", "cohere-transcribe-2.0", "cohere-transcribe-2.0-Q8_0.gguf"),
     ),
   ),
   /** Cohere Transcribe is validated on ~35 s clips; longer input loops. */
@@ -49,8 +49,10 @@ export const config = {
   asrTimeoutMs: numberEnv("REPARTEE_ASR_TIMEOUT_MS", 3_600_000),
   /** CPU threads for the ASR host; 0 lets the library pick. */
   asrThreads: numberEnv("REPARTEE_ASR_THREADS", 0),
-  /** Cohere Transcribe takes an ISO code; the env var stays in English. */
+  /** ISO code, or "auto" to let the model detect the language. */
   asrLanguage: env("REPARTEE_ASR_LANGUAGE", "en"),
+  /** "verbatim" keeps fillers and repetitions; "clean" removes them. */
+  asrStyle: env("REPARTEE_ASR_STYLE", "verbatim"),
   summaryEnabled: boolEnv("REPARTEE_SUMMARY", true),
   summaryMaxChars: 24_000,
   summaryMaxTokens: 900,

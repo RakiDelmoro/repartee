@@ -8,15 +8,15 @@ flowchart LR
   W -->|"WAV + .done"| Q["data/recordings/YYYY-MM-DD/"]
   Q --> K["worker"]
   K --> T["asr-host<br/>Cohere Transcribe (CPU)"]
-  K --> L["llama-server<br/>LFM3-Omni"]
+  K --> L["llama-server<br/>LFM3-1.7B"]
   K --> M["knowledge-base/YYYY-MM-DD/"]
   M --> I["SQLite FTS5 + Granite"]
   I --> U["web UI"]
 ```
 
 All application code is Bun + TypeScript. Three local models do the work:
-**Cohere Transcribe 03-2026** for speech-to-text (a resident CPU process),
-**LFM3-Omni-2B** for summaries and answers, and **Granite Embedding English R2**
+**Cohere Transcribe 2** for speech-to-text (a resident CPU process),
+**LFM3-1.7B** for summaries and answers, and **Granite Embedding English R2**
 for search (both `llama-server` processes on the GPU). Both GPU models fit on
 one 8 GB card: resident together they measured 5784 MiB with 2330 MiB free.
 
@@ -107,7 +107,7 @@ compose` is not used.
    bun run dev
    ```
 
-   `dev.ts` starts, in order: `omni` (`llama-server`, LFM3-Omni on
+   `dev.ts` starts, in order: `omni` (`llama-server`, LFM3-1.7B on
    `127.0.0.1:8080`) and `granite` (embeddings on `127.0.0.1:8081`), waits for
    their `/health`, then `receiver`, `worker`, and `web`. It prefixes every
    line with the service name, restarts a crashed service after 2 s, and
@@ -257,8 +257,8 @@ Three models, all local, all downloaded into the workspace `models/` folder:
 
 | Role | Model | File | Size | Runs on |
 |---|---|---|---|---|
-| Speech-to-text (ASR) | [Cohere Transcribe 03-2026](https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf), Q8_0 GGUF | `models/cohere-transcribe-03-2026-Q8_0.gguf` | 2.41 GB | CPU, worker child |
-| Summaries and `/api/ask` | [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF), Q4_K_M + Q8_0 projector | `models/LFM3-Omni-2B-GGUF/…` | 1.10 + 0.51 GB | GPU, `:8080` |
+| Speech-to-text (ASR) | [Cohere Transcribe 2](https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf), Q8_0 GGUF | `models/cohere-transcribe-2.0/…` | 2.35 GB | CPU, worker child |
+| Summaries and `/api/ask` | [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF), Q4_K_M | `models/LFM3-1.7B-GGUF/…` | 1.02 GB | GPU, `:8080` |
 | Search embeddings | [Granite Embedding English R2](https://huggingface.co/mrutkows/granite-embedding-english-r2-GGUF), Q8_0 | `models/granite-embedding-english-r2-GGUF/…` | 0.16 GB | GPU, `:8081` |
 
 Both GPU models run on one 8 GB card. Measured on a Quadro RTX 4000 with both
@@ -277,31 +277,36 @@ are data: they are not baked into the image.
 missing into:
 
 ```text
-models/LFM3-Omni-2B-GGUF/LFM3-Omni-2B-Q4_K_M.gguf
-models/LFM3-Omni-2B-GGUF/mmproj-LFM3-Omni-2B-Q8_0.gguf
+models/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf
 models/granite-embedding-english-r2-GGUF/granite-embedding-english-r2-Q8_0.gguf
-models/cohere-transcribe-03-2026-Q8_0.gguf
+models/cohere-transcribe-2.0/cohere-transcribe-2.0-Q8_0.gguf
 ```
 
 The first run downloads roughly 4.1 GB. Later starts skip existing files. Model
 updates are file replacements; they do not rebuild the image.
 
-### Speech-to-text: Cohere Transcribe 03-2026
+### Speech-to-text: Cohere Transcribe 2
 
-The ASR model is **Cohere Transcribe 03-2026**, Cohere's open 2B-parameter
-audio-in/text-out speech recognition model: a Conformer encoder with a
-Transformer decoder, Apache-2.0, trained on 14 languages. We run the
-[handy-computer GGUF conversion](https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf)
-(Q8_0, 2.41 GB) through
+The ASR model is **Cohere Transcribe 2** (`cohere-transcribe-2.0`), Cohere's open
+2.1B-parameter speech recognition model: a FastConformer encoder with a
+GQA Transformer decoder, Apache-2.0, trained on 14 languages. We run the
+[handy-computer GGUF conversion](https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf)
+(Q8_0, 2.35 GB) through
 [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)'s C API. The
 upstream `CohereLabs` repository is gated; the `handy-computer` GGUF is not.
 
-- **It is the only speech model.** LFM3-Omni used to transcribe; it now only
+It replaced `cohere-transcribe-03-2026`. Against that model it cuts English WER
+from 6.72% to 4.97%, far-field WER from 15.03% to 8.13%, and long-form WER from
+14.07% to 7.77%. The largest single gain is on non-speech: the share of silent
+clips that produced any output at all drops from 48.71% to 0.00%, which is what
+turned near-silent recordings into repeated hallucinated phrases.
+
+- **It is the only speech model.** The LLM used to transcribe; it now only
   does summaries and `/api/ask`. Nothing else in the pipeline touches audio.
 - **It runs on the CPU, resident.** `native/asr-host` is a small C program that
   loads the model once and serves jobs from the worker over stdin. The GPU
-  belongs to Omni and Granite, so transcribing a recording never competes with
-  an in-flight query. Measured: ~11 s model load once per process, then ~3.4×
+  belongs to the LLM and Granite, so transcribing a recording never competes with
+  an in-flight query. Measured: ~10 s model load once per process, then ~2×
   realtime per recording.
 - **It is a child of the worker, not a `dev.ts` service.** `AsrHost.ensureStarted()`
   in `src/asr.ts` spawns it lazily on the **first** `transcribe()` call, so it
@@ -310,6 +315,14 @@ upstream `CohereLabs` repository is gated; the `handy-computer` GGUF is not.
   `ASR host exited (code); the next job will restart it` and the next recording
   respawns it. `bun run transcribe` and `bun run process` spawn their own host
   and close it on exit.
+- **Word timestamps are real.** The host asks for `TRANSCRIBE_TIMESTAMPS_WORD`
+  and `src/asr.ts` offsets each word by its chunk's `startS`, so
+  `Transcript.words` carries absolute times. Chunk `start_s`/`end_s` are still
+  interpolated from character offsets in `src/search.ts`; wiring them to word
+  timings is the next step.
+- **Language and style are configurable.** `REPARTEE_ASR_LANGUAGE` takes an ISO
+  code or `auto` for detection; `REPARTEE_ASR_STYLE` takes `verbatim` (default,
+  keeps fillers and repetitions) or `clean`.
 - **Input is 16 kHz mono WAV.** The receiver already writes that format, so the
   worker passes recordings straight through.
 - **Chunking is ours, not the model's.** `src/audio.ts` cuts a recording into
@@ -319,13 +332,15 @@ upstream `CohereLabs` repository is gated; the `handy-computer` GGUF is not.
 - **Chunk length matters.** Upstream validates ~35 s clips. At 35 s the model
   tracks the previous ASR's word counts; at 60 s it drops ~18% of words and at
   360 s it loops. Keep `REPARTEE_ASR_CHUNK_SECONDS` at 35.
-- **Truncated decodes fail the job.** When a decode starts looping, or stops at
-  the context budget, the host reports it and the worker treats the recording as
-  failed, so an incomplete transcript is never stored. Retry with
+- **Truncated decodes fail the job.** Transcribe 2 has no repetition stop, so a
+  decode that starts looping runs to the 512-token cap and reports
+  `output truncated`; the worker treats the recording as failed, so an
+  incomplete transcript is never stored. Retry with
   `bun run process <wav> --force`.
-- **No auto-detect, no timestamps, no translation.** The model covers 14
-  languages but the language is passed explicitly
-  (`REPARTEE_ASR_LANGUAGE`, default `en`), and output is plain text.
+- **No translation.** The model covers 14 languages and can detect which one is
+  spoken (`REPARTEE_ASR_LANGUAGE=auto`), but it never translates: output is the
+  transcript in the spoken language. Auto mode does not report which language it
+  detected.
 
 Try it on one file without the worker:
 
@@ -349,7 +364,7 @@ for the step-by-step flow. On native Linux the same single command applies:
 bun run dev
 ```
 
-It starts llama-server (Omni + Granite), receiver, worker, and UI, and needs
+It starts llama-server (LFM3 + Granite), receiver, worker, and UI, and needs
 `/dev/ttyACM0` present.
 
 The worker never loads an LLM; it calls llama-server over HTTP for summaries and
@@ -364,8 +379,8 @@ rather than answering without a model:
 
 | Model | Required by | Without it |
 |---|---|---|
-| Cohere Transcribe | worker | recording stays queued |
-| LFM3-Omni | worker, `serve` | no summary → `.error`; `serve` refuses to start |
+| Cohere Transcribe 2 | worker | recording stays queued |
+| LFM3-1.7B | worker, `serve` | no summary → `.error`; `serve` refuses to start |
 | Granite | `index`, `serve`, worker | `index` and `serve` refuse; worker leaves recordings queued |
 
 `/api/ask` answers with the model or returns `503 model unavailable`. Search
@@ -413,25 +428,25 @@ The worker also reads legacy flat `data/recordings/*.wav` files. Audio stays in
 | `REPARTEE_RECORDINGS` | `<data>/recordings` | recordings folder |
 | `REPARTEE_KNOWLEDGE_BASE` | `<cwd>/knowledge-base` | Markdown folder |
 | `REPARTEE_INDEX` | `<data>/kb.sqlite` | hybrid index |
-| `REPARTEE_INFERENCE_URL` | `http://127.0.0.1:8080/v1` | Omni server |
-| `REPARTEE_INFERENCE_MODEL` | `LFM3-Omni-2B` | request model label |
+| `REPARTEE_INFERENCE_URL` | `http://127.0.0.1:8080/v1` | LLM server |
+| `REPARTEE_INFERENCE_MODEL` | `LFM3-1.7B` | request model label |
 | `REPARTEE_EMBEDDINGS_URL` | `http://127.0.0.1:8081/v1` | embeddings server |
 | `REPARTEE_EMBEDDINGS_MODEL` | `granite-embedding-english-r2` | request model label |
 | `REPARTEE_STT_LANGUAGE` | `English` | transcript language label |
 | `REPARTEE_ASR_BINARY` | `/opt/asr-host/repartee-asr-host` | ASR host binary; the devcontainer image builds it from `native/asr-host` |
-| `REPARTEE_ASR_GGUF` | `<home>/models/cohere-transcribe-03-2026-Q8_0.gguf` | ASR GGUF path |
+| `REPARTEE_ASR_GGUF` | `<home>/models/cohere-transcribe-2.0/cohere-transcribe-2.0-Q8_0.gguf` | ASR GGUF path |
 | `REPARTEE_ASR_CHUNK_SECONDS` | `35` | pause-aligned ASR chunk length |
-| `REPARTEE_ASR_LANGUAGE` | `en` | ISO code passed to the ASR host |
+| `REPARTEE_ASR_LANGUAGE` | `en` | ISO code passed to the ASR host, or `auto` to detect |
+| `REPARTEE_ASR_STYLE` | `verbatim` | `clean` drops fillers and repetitions |
 | `REPARTEE_ASR_THREADS` | `0` | CPU threads for the ASR host; `0` lets the library pick |
 | `REPARTEE_SUMMARY` | `1` | `0` stores transcripts without summaries |
 | `REPARTEE_WORKER_POLL` | `2` | worker poll seconds |
 | `REPARTEE_WEB_HOST` | `127.0.0.1` | web bind address |
 | `REPARTEE_WEB_PORT` | `3000` | web port |
 | `REPARTEE_LLAMA_SERVER` | `llama-server` | dev binary path |
-| `REPARTEE_NGL` | `99` | dev Omni GPU layers; `0` for CPU |
+| `REPARTEE_NGL` | `99` | dev LLM GPU layers; `0` for CPU |
 | `REPARTEE_GRANITE_NGL` | `99` | dev Granite GPU layers; `0` for CPU |
-| `REPARTEE_OMNI_GGUF` | — | Omni GGUF path |
-| `REPARTEE_MMPROJ_GGUF` | — | Omni projector path |
+| `REPARTEE_OMNI_GGUF` | — | LLM GGUF path |
 | `REPARTEE_EMBEDDING_GGUF` | — | Granite GGUF path |
 
 ## Protocol
@@ -469,7 +484,7 @@ and XVF3800 I2S firmware.
 | jobs stay queued | `REPARTEE_INFERENCE_URL`; `llama-server /health`; `REPARTEE_ASR_BINARY` and `REPARTEE_ASR_GGUF` exist |
 | `.error` file | `bun run process <wav> --force` |
 | `.error` mentions repetition guard | chunk looped; retry, or lower `REPARTEE_ASR_CHUNK_SECONDS` |
-| `.error` after a summary failure | LFM3-Omni was down; restart it and run `bun run process <wav> --force` |
+| `.error` after a summary failure | the LLM was down; restart it and run `bun run process <wav> --force` |
 | `serve` refuses to start | a model is missing or down; `bun run dev:web` starts both |
 | `503 model unavailable` | LLM or embeddings server died mid-run; check the `[omni]` / `[granite]` log lines |
 | `has no embeddings; run bun run index` | the index has chunks but no vectors; rebuild with granite up |

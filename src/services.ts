@@ -41,16 +41,7 @@ export function inferenceServices(): ServiceSpec[] {
 
   const omni = firstExisting([
     env("REPARTEE_OMNI_GGUF", ""),
-    join(config.home, "models", "LFM3-Omni-2B-GGUF", "LFM3-Omni-2B-Q4_K_M.gguf"),
-  ]);
-  const mmproj = firstExisting([
-    env("REPARTEE_MMPROJ_GGUF", ""),
-    join(
-      config.home,
-      "models",
-      "LFM3-Omni-2B-GGUF",
-      "mmproj-LFM3-Omni-2B-Q8_0.gguf",
-    ),
+    join(config.home, "models", "LFM3-1.7B-GGUF", "LFM3-1.7B-Q4_K_M.gguf"),
   ]);
   const granite = firstExisting([
     env("REPARTEE_EMBEDDING_GGUF", ""),
@@ -69,7 +60,7 @@ export function inferenceServices(): ServiceSpec[] {
   // both resident measured 5784 MiB with 2330 MiB free, and a 64-chunk batch
   // slowed a concurrent Omni completion by 8%.
   const graniteNgl = env("REPARTEE_GRANITE_NGL", "99");
-  if (omni && mmproj) {
+  if (omni) {
     specs.push({
       name: "omni",
       kind: "inference",
@@ -77,8 +68,6 @@ export function inferenceServices(): ServiceSpec[] {
         llama,
         "-m",
         omni,
-        "--mmproj",
-        mmproj,
         "-c",
         "8192",
         "--host",
@@ -96,8 +85,8 @@ export function inferenceServices(): ServiceSpec[] {
     // Summaries and /api/ask both require the model; there is no answer path
     // without it.
     throw new Error(
-      "LFM3-Omni GGUF not found; summaries and answers cannot run. " +
-        "Set REPARTEE_OMNI_GGUF and REPARTEE_MMPROJ_GGUF.",
+      "LFM3-1.7B GGUF not found; summaries and answers cannot run. " +
+        "Set REPARTEE_OMNI_GGUF.",
     );
   }
 

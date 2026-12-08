@@ -3,11 +3,20 @@ export interface AudioChunk {
   endS: number;
 }
 
+/** One word with the time the ASR model measured for it, in seconds. */
+export interface WordTiming {
+  startS: number;
+  endS: number;
+  text: string;
+}
+
 export interface Transcript {
   text: string;
   language: string;
   durationS: number;
   chunks: AudioChunk[];
+  /** Absolute word timings, offset by the chunk each word came from. */
+  words: WordTiming[];
   model: string;
   elapsedS: number;
 }

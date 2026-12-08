@@ -12,7 +12,7 @@ import {
 } from "./audio.ts";
 import { config } from "./config.ts";
 import { logger } from "./log.ts";
-import type { AudioChunk, Transcript } from "./types.ts";
+import type { AudioChunk, Transcript, WordTiming } from "./types.ts";
 
 const log = logger("asr");
 
@@ -26,12 +26,20 @@ const REPETITION_ERROR = "output repetition";
 /** Matches what the host writes for an utterance whose decode was cut short. */
 const TRUNCATED_ERROR = "output truncated";
 
+interface HostWord {
+  t0: number;
+  t1: number;
+  text: string;
+}
+
 interface HostLine {
   event?: "ready" | "done" | "error";
   load_ms?: number;
   file?: string;
   text?: string;
   error?: string | null;
+  /** Per-word timings in ms, relative to the chunk. Absent on older models. */
+  words?: HostWord[];
 }
 
 export class AsrUnavailableError extends Error {
@@ -69,6 +77,7 @@ class AsrHost {
     private readonly language: string,
     private readonly threads: number,
     private readonly timeoutMs: number,
+    private readonly style: string,
   ) {}
 
   /** True when the host binary and model file are both present. */
@@ -96,6 +105,7 @@ class AsrHost {
         "--language",
         this.language,
       ];
+      if (this.style) args.push("--style", this.style);
       if (this.threads > 0) args.push("--threads", String(this.threads));
 
       const started = performance.now();
@@ -308,6 +318,7 @@ export class CohereTranscriber {
   readonly chunkSeconds: number;
   readonly timeoutMs: number;
   readonly threads: number;
+  readonly style: string;
   private readonly host: AsrHost;
 
   constructor(
@@ -318,6 +329,7 @@ export class CohereTranscriber {
       chunkSeconds?: number;
       timeoutMs?: number;
       threads?: number;
+      style?: string;
     } = {},
   ) {
     this.binary = options.binary ?? config.asrBinary;
@@ -326,12 +338,14 @@ export class CohereTranscriber {
     this.chunkSeconds = options.chunkSeconds ?? config.asrChunkSeconds;
     this.timeoutMs = options.timeoutMs ?? config.asrTimeoutMs;
     this.threads = options.threads ?? config.asrThreads;
+    this.style = options.style ?? config.asrStyle;
     this.host = new AsrHost(
       this.binary,
       this.model,
       this.language,
       this.threads,
       this.timeoutMs,
+      this.style,
     );
   }
 
@@ -376,6 +390,7 @@ export class CohereTranscriber {
 
       const rows = await this.host.transcribeFiles(files, counts);
       const pieces: string[] = [];
+      const words: WordTiming[] = [];
       for (const [index, row] of rows.entries()) {
         if (row.error) {
           if (row.error.includes(REPETITION_ERROR)) {
@@ -396,6 +411,18 @@ export class CohereTranscriber {
         }
         const text = cleanText(row.text ?? "");
         if (text) pieces.push(text);
+        // Word times are relative to the chunk, so shift them into the
+        // recording's own timeline.
+        const offset = chunks[index]?.startS ?? 0;
+        for (const word of row.words ?? []) {
+          const text = word.text.trim();
+          if (!text) continue;
+          words.push({
+            startS: offset + word.t0 / 1000,
+            endS: offset + word.t1 / 1000,
+            text,
+          });
+        }
       }
       if (rows.length !== chunks.length) {
         throw new Error(
@@ -408,6 +435,7 @@ export class CohereTranscriber {
         language: config.language,
         durationS,
         chunks,
+        words,
         model: this.model,
         elapsedS: (performance.now() - started) / 1000,
       };

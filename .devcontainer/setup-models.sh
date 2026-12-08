@@ -29,25 +29,20 @@ fetch() {
 }
 
 fetch \
-  "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/main/LFM3-Omni-2B-Q4_K_M.gguf" \
-  "$ROOT/models/LFM3-Omni-2B-GGUF/LFM3-Omni-2B-Q4_K_M.gguf" \
-  1099630080
-
-fetch \
-  "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/main/mmproj-LFM3-Omni-2B-Q8_0.gguf" \
-  "$ROOT/models/LFM3-Omni-2B-GGUF/mmproj-LFM3-Omni-2B-Q8_0.gguf" \
-  506842528
+  "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf" \
+  "$ROOT/models/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf" \
+  1099627808
 
 fetch \
   "https://huggingface.co/mrutkows/granite-embedding-english-r2-GGUF/resolve/main/granite-embedding-english-r2-Q8_0.gguf" \
   "$ROOT/models/granite-embedding-english-r2-GGUF/granite-embedding-english-r2-Q8_0.gguf" \
   160208224
 
-# Cohere Transcribe 03-2026 Q8_0. The upstream CohereLabs repo is gated; this
-# handy-computer re-quantization is Apache-2.0 and ungated.
+# Cohere Transcribe 2 Q8_0. The upstream CohereLabs repo is gated; this
+# handy-computer conversion is Apache-2.0 and ungated.
 fetch \
-  "https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf/resolve/main/cohere-transcribe-03-2026-Q8_0.gguf" \
-  "$ROOT/models/cohere-transcribe-03-2026-Q8_0.gguf" \
-  2410655232
+  "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/main/cohere-transcribe-2.0-Q8_0.gguf" \
+  "$ROOT/models/cohere-transcribe-2.0/cohere-transcribe-2.0-Q8_0.gguf" \
+  2352361856
 
 echo "model assets ready in $ROOT/models"

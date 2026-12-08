@@ -49,7 +49,8 @@ function fakeHost(rows: string, options: { exitCode?: number } = {}): string {
   return path;
 }
 
-const MODEL = "/workspaces/repartee/models/cohere-transcribe-03-2026-Q8_0.gguf";
+const MODEL =
+  "/workspaces/repartee/models/cohere-transcribe-2.0/cohere-transcribe-2.0-Q8_0.gguf";
 const roots: string[] = [];
 
 function fixture(seconds: number): string {

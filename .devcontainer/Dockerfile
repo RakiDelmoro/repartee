@@ -41,7 +41,9 @@ ENV REPARTEE_LLAMA_SERVER=/usr/local/bin/llama-server
 # it is compiled here. CPU only: the GPU belongs to the language models, so a
 # recording being transcribed never competes with an in-flight query. That also
 # removes the CUDA toolchain this image used to carry for it.
-ARG TRANSCRIBE_CPP_REF=009bcf1
+# fcdf11c adds Cohere Transcribe 2 (cohere_v2) with word timestamps; the earlier
+# 009bcf1 pin only knew cohere-transcribe-03-2026.
+ARG TRANSCRIBE_CPP_REF=fcdf11ce393741db1bf7a84c9d3b6d74c6684866
 
 RUN set -eux; \
     apt-get update; \

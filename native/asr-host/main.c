@@ -107,6 +107,7 @@ static void emit_error(const char * message) {
 
 static int run_job(struct transcribe_session * session,
                    const char *              language,
+                   const char *              style,
                    const char *              list_path) {
     FILE * list = fopen(list_path, "r");
     if (!list) {
@@ -150,6 +151,14 @@ static int run_job(struct transcribe_session * session,
     struct transcribe_run_params rp;
     transcribe_run_params_init(&rp);
     rp.language = language;
+    // Word timestamps are what make a chunk's start_s/end_s real data instead
+    // of an interpolation over character offsets.
+    rp.timestamps = TRANSCRIBE_TIMESTAMPS_WORD;
+    if (style && strcmp(style, "clean") == 0) {
+        rp.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN;
+    } else if (style && strcmp(style, "verbatim") == 0) {
+        rp.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM;
+    }
 
     const transcribe_status st =
         transcribe_run_batch(session, (const float * const *) pcm, counts, n, &rp);
@@ -173,7 +182,25 @@ static int run_job(struct transcribe_session * session,
             } else {
                 fputs("null", stdout);
             }
-            fputs("}\n", stdout);
+            // Word timings, when the model produced them. A model that does
+            // not support them reports zero words and the field is empty, so
+            // the worker must treat it as optional.
+            fputs(",\"words\":[", stdout);
+            const int n_words = transcribe_batch_n_words(session, i);
+            for (int j = 0; j < n_words; ++j) {
+                struct transcribe_word w;
+                transcribe_word_init(&w);
+                if (transcribe_batch_get_word(session, i, j, &w) != TRANSCRIBE_OK) {
+                    continue;
+                }
+                if (j > 0) {
+                    putchar(',');
+                }
+                printf("{\"t0\":%lld,\"t1\":%lld,\"text\":", (long long) w.t0_ms, (long long) w.t1_ms);
+                print_json_string(w.text ? w.text : "");
+                putchar('}');
+            }
+            fputs("]}\n", stdout);
         }
         struct transcribe_timings t;
         transcribe_timings_init(&t);
@@ -196,6 +223,7 @@ static int run_job(struct transcribe_session * session,
 int main(int argc, char ** argv) {
     const char * model_path = NULL;
     const char * language   = "en";
+    const char * style      = NULL;
     int          threads    = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -203,10 +231,12 @@ int main(int argc, char ** argv) {
             model_path = argv[++i];
         } else if (strcmp(argv[i], "--language") == 0 && i + 1 < argc) {
             language = argv[++i];
+        } else if (strcmp(argv[i], "--style") == 0 && i + 1 < argc) {
+            style = argv[++i];
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             threads = atoi(argv[++i]);
         } else {
-            fprintf(stderr, "usage: %s --model <gguf> [--language <iso>] [--threads <n>]\n", argv[0]);
+            fprintf(stderr, "usage: %s --model <gguf> [--language <iso>] [--style verbatim|clean] [--threads <n>]\n", argv[0]);
             return 2;
         }
     }
@@ -261,7 +291,7 @@ int main(int argc, char ** argv) {
         if (len == 0) {
             continue;
         }
-        run_job(session, language, job);
+        run_job(session, language, style, job);
     }
 
     transcribe_session_free(session);

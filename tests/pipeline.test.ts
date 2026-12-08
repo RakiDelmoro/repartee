@@ -48,6 +48,14 @@ class FakeTranscriber implements Transcriber {
       language: "English",
       durationS: 12.5,
       chunks: [{ startS: 0, endS: 12.5 }],
+      words: this.text
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((word, index) => ({
+          startS: index * 0.5,
+          endS: index * 0.5 + 0.4,
+          text: word,
+        })),
       model: "fake",
       elapsedS: 0.1,
     };
