@@ -49,6 +49,11 @@ export const config = {
   asrTimeoutMs: numberEnv("REPARTEE_ASR_TIMEOUT_MS", 3_600_000),
   /** CPU threads for the ASR host; 0 lets the library pick. */
   asrThreads: numberEnv("REPARTEE_ASR_THREADS", 0),
+  /**
+   * cpu | cuda | auto. CUDA measured ~10x faster on encode+decode, but it
+   * competes with the language models for VRAM, so cpu stays the default.
+   */
+  asrBackend: env("REPARTEE_ASR_BACKEND", "cpu"),
   /** ISO code, or "auto" to let the model detect the language. */
   asrLanguage: env("REPARTEE_ASR_LANGUAGE", "en"),
   /** "verbatim" keeps fillers and repetitions; "clean" removes them. */

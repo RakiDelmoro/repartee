@@ -33,6 +33,7 @@ function entry(overrides: Partial<Entry> = {}): Entry {
     createdAt: "2026-11-28T12:00:13",
     summary: "Visa paperwork.",
     transcript: "We discussed the visa paperwork.",
+    keys: [],
     ...overrides,
   };
 }

@@ -35,6 +35,11 @@ export interface Entry {
   createdAt: string;
   summary: string;
   transcript: string;
+  /**
+   * Search keys extracted from the transcript. They are the tree's lexical
+   * anchors: a summary can drop a name, a key list should not.
+   */
+  keys: string[];
 }
 
 export interface EntryRow {

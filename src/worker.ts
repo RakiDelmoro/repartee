@@ -132,6 +132,9 @@ export async function processRecording(
     createdAt: new Date().toISOString().slice(0, 19),
     summary,
     transcript: text,
+    // The worker has no key extractor: `bun run keys` backfills them, and a
+    // conversation without keys is still reachable through its summary.
+    keys: [],
   };
 
   const written = knowledgeBase.write(root, entry, force);

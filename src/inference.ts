@@ -127,7 +127,7 @@ export class InferenceClient {
     }
   }
 
-  private async generate(
+  protected async generate(
     messages: unknown[],
     maxTokens: number,
     timeoutMs = this.timeoutMs,
@@ -183,6 +183,11 @@ export class InferenceClient {
       if (summary) partials.push(summary);
     }
     return partials.length ? this.summaryOnce(partials.join("\n\n")) : "";
+  }
+
+  /** Raw completion with an explicit prompt, for callers that own their own. */
+  async askRaw(messages: unknown[], maxTokens: number): Promise<string> {
+    return this.generate(messages, maxTokens, config.answerTimeoutMs);
   }
 
   async ask(

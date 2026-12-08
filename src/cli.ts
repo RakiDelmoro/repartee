@@ -8,6 +8,9 @@ import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
 import { runSerial } from "./receiver.ts";
 import { Index } from "./search.ts";
+import { askTree } from "./tree.ts";
+import { LlmNavigator } from "./tree-llm.ts";
+import { extractKeys } from "./keys.ts";
 import { startServer, SearchService } from "./api.ts";
 import {
   processRecording,
@@ -192,6 +195,67 @@ async function searchCommand(args: string[]): Promise<void> {
   );
 }
 
+async function keysCommand(args: string[]): Promise<void> {
+  const parsed = valuesOf(args, {
+    "knowledge-base": { type: "string" },
+    force: { type: "boolean" },
+  });
+  const root = resolve(
+    text(parsed.values["knowledge-base"], config.knowledgeBaseDir),
+  );
+  const force = flag(parsed.values.force);
+  const client = new InferenceClient();
+  const rows = knowledgeBase.walk(root);
+  let updated = 0;
+  for (const { path, entry } of rows) {
+    if (entry.keys.length && !force) continue;
+    const keys = await extractKeys(entry.transcript, client);
+    if (!keys.length) {
+      log.warn(`${entry.id}: no keys extracted`);
+      continue;
+    }
+    knowledgeBase.write(root, { ...entry, keys }, true);
+    updated += 1;
+    log.info(`${entry.id}: ${keys.length} keys`);
+  }
+  print({ conversations: rows.length, updated });
+}
+
+async function treeCommand(args: string[]): Promise<void> {
+  const parsed = valuesOf(args, {
+    "knowledge-base": { type: "string" },
+    beam: { type: "string" },
+    leaves: { type: "string" },
+    json: { type: "boolean" },
+  });
+  const query = parsed.positionals.join(" ").trim();
+  if (!query) throw new Error("tree needs a query");
+  const root = resolve(
+    text(parsed.values["knowledge-base"], config.knowledgeBaseDir),
+  );
+  const result = await askTree(query, {
+    root,
+    navigator: new LlmNavigator(),
+    navigate: {
+      beam: numberValue(parsed.values.beam, 3),
+      maxLeaves: numberValue(parsed.values.leaves, 3),
+    },
+  });
+  if (flag(parsed.values.json)) {
+    print(result);
+    return;
+  }
+  console.log(result.answer);
+  console.log("");
+  console.log(`considered ${result.considered.length} nodes, ${result.backtracks} backtracks`);
+  for (const hit of result.hits) {
+    console.log(`  ✓ ${hit.id} via ${hit.route.path.join(" › ")}`);
+  }
+  for (const miss of result.rejected) {
+    console.log(`  ✗ ${miss.id}: ${miss.reason}`);
+  }
+}
+
 async function main(): Promise<void> {
   const [command, ...rest] = process.argv.slice(2);
   if (!command || command === "help" || command === "--help" || command === "-h") {
@@ -204,6 +268,8 @@ async function main(): Promise<void> {
         "  serve          serve the API and web UI",
         "  index          build or update the hybrid search index",
         "  search <q>     query the index",
+        "  keys           extract search keys into conversation frontmatter",
+        "  tree <q>       query by walking the knowledge-base tree",
         "  conversations  list recent conversations",
         "  show <id>      print one conversation",
         "  process <wav>  process one recording",
@@ -219,6 +285,8 @@ async function main(): Promise<void> {
   if (command === "worker") return worker(rest);
   if (command === "serve") return serve(rest);
   if (command === "index") return indexCommand(rest);
+  if (command === "keys") return keysCommand(rest);
+  if (command === "tree") return treeCommand(rest);
   if (command === "search") {
     return searchCommand(rest);
   }

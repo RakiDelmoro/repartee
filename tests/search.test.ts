@@ -79,6 +79,7 @@ function entry(
     createdAt: "2026-11-28T12:00:13",
     summary: "",
     transcript: "",
+    keys: [],
     ...overrides,
   };
 }

@@ -75,6 +75,7 @@ function render(entry: Entry): string {
     audio_bytes: entry.audioBytes,
     status: entry.status,
     created_at: entry.createdAt,
+    keys: entry.keys,
   };
   const frontmatter = stringifyYaml(meta, { lineWidth: 0 });
   const body =
@@ -145,6 +146,17 @@ function numberOrNull(value: unknown): number | null {
   return Number.isFinite(number) ? number : null;
 }
 
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
 export function read(path: string): Entry {
   const text = readFileSync(path, "utf8");
   if (!text.startsWith("---\n")) {
@@ -178,6 +190,7 @@ export function read(path: string): Entry {
     createdAt: String(meta.created_at ?? ""),
     summary,
     transcript,
+    keys: stringList(meta.keys),
   };
 }
 
