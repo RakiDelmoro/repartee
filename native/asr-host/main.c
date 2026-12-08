@@ -225,6 +225,9 @@ int main(int argc, char ** argv) {
     const char * language   = "en";
     const char * style      = NULL;
     int          threads    = 0;
+    // CPU by default: the GPU belongs to the language models, so a recording
+    // being transcribed never competes with an in-flight query.
+    transcribe_backend_request backend = TRANSCRIBE_BACKEND_CPU;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -235,8 +238,20 @@ int main(int argc, char ** argv) {
             style = argv[++i];
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             threads = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+            const char * name = argv[++i];
+            if (strcmp(name, "cuda") == 0) {
+                backend = TRANSCRIBE_BACKEND_CUDA;
+            } else if (strcmp(name, "cpu") == 0) {
+                backend = TRANSCRIBE_BACKEND_CPU;
+            } else if (strcmp(name, "auto") == 0) {
+                backend = TRANSCRIBE_BACKEND_AUTO;
+            } else {
+                fprintf(stderr, "error: unknown backend '%s' (want cpu, cuda, or auto)\n", name);
+                return 2;
+            }
         } else {
-            fprintf(stderr, "usage: %s --model <gguf> [--language <iso>] [--style verbatim|clean] [--threads <n>]\n", argv[0]);
+            fprintf(stderr, "usage: %s --model <gguf> [--language <iso>] [--style verbatim|clean] [--threads <n>] [--backend cpu|cuda|auto]\n", argv[0]);
             return 2;
         }
     }
@@ -249,7 +264,7 @@ int main(int argc, char ** argv) {
 
     struct transcribe_model_load_params mp;
     transcribe_model_load_params_init(&mp);
-    mp.backend = TRANSCRIBE_BACKEND_CPU;
+    mp.backend = backend;
     // mmap keeps the F16 weights file-backed and converts them per access on
     // the CPU path, which measured ~4x slower per decode than copying once.
     mp.no_mmap = true;

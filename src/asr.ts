@@ -78,6 +78,7 @@ class AsrHost {
     private readonly threads: number,
     private readonly timeoutMs: number,
     private readonly style: string,
+    private readonly backend: string,
   ) {}
 
   /** True when the host binary and model file are both present. */
@@ -106,6 +107,7 @@ class AsrHost {
         this.language,
       ];
       if (this.style) args.push("--style", this.style);
+      if (this.backend) args.push("--backend", this.backend);
       if (this.threads > 0) args.push("--threads", String(this.threads));
 
       const started = performance.now();
@@ -319,6 +321,7 @@ export class CohereTranscriber {
   readonly timeoutMs: number;
   readonly threads: number;
   readonly style: string;
+  readonly backend: string;
   private readonly host: AsrHost;
 
   constructor(
@@ -330,6 +333,7 @@ export class CohereTranscriber {
       timeoutMs?: number;
       threads?: number;
       style?: string;
+      backend?: string;
     } = {},
   ) {
     this.binary = options.binary ?? config.asrBinary;
@@ -339,6 +343,7 @@ export class CohereTranscriber {
     this.timeoutMs = options.timeoutMs ?? config.asrTimeoutMs;
     this.threads = options.threads ?? config.asrThreads;
     this.style = options.style ?? config.asrStyle;
+    this.backend = options.backend ?? config.asrBackend;
     this.host = new AsrHost(
       this.binary,
       this.model,
@@ -346,6 +351,7 @@ export class CohereTranscriber {
       this.threads,
       this.timeoutMs,
       this.style,
+      this.backend,
     );
   }
 
