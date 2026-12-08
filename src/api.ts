@@ -2,15 +2,12 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { config } from "./config.ts";
-import {
-  answerBlocks,
-  InferenceUnavailableError,
-  type Answerer,
-} from "./inference.ts";
+import { InferenceUnavailableError } from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
-import { Index, type EmbeddingSource } from "./search.ts";
-import type { NeuralData, SearchHit } from "./types.ts";
+import { neuralMap } from "./neural.ts";
+import { askTree, type Navigator } from "./tree.ts";
+import type { NeuralData } from "./types.ts";
 
 const log = logger("api");
 const ROOT = resolve(import.meta.dir, "..");
@@ -28,108 +25,79 @@ function stringField(payload: Record<string, unknown>, key: string): string {
   return typeof value === "string" ? value : "";
 }
 
-function boolField(payload: Record<string, unknown>, key: string): boolean {
-  const value = payload[key];
-  return value === true || value === "true" || value === 1;
-}
-
 export interface AskResult {
   answer: string;
-  sources: SearchHit[];
+  /** Conversation ids the navigator read, best first. */
   sessions: string[];
-  /** Always "llm": a template answer is no longer a possible outcome. */
-  mode: "llm";
+  /** Every node the navigator considered, so a miss is debuggable. */
+  considered: string[];
+  /** Leaves it opened and rejected, with its reason. */
+  rejected: Array<{ id: string; reason: string }>;
+  backtracks: number;
 }
 
+/**
+ * Serves the knowledge graph and, when a navigator is present, answers
+ * questions. The graph needs no model at all — it is key overlap — so `web`
+ * starts without one and reports `answer: false` until an LLM is reachable.
+ */
 export class SearchService {
-  readonly index: Index;
-  readonly embedder: EmbeddingSource;
   readonly knowledgeBaseDir: string;
-  readonly answerer: Answerer;
+  readonly navigator: Navigator | null;
 
   constructor(options: {
-    indexPath: string;
     knowledgeBaseDir: string;
-    embedder: EmbeddingSource;
-    answerer: Answerer;
+    navigator?: Navigator | null;
   }) {
-    this.index = new Index(options.indexPath);
     this.knowledgeBaseDir = options.knowledgeBaseDir;
-    this.embedder = options.embedder;
-    this.answerer = options.answerer;
+    this.navigator = options.navigator ?? null;
   }
 
-  async initialize(): Promise<void> {
-    await this.index.build(this.knowledgeBaseDir, { embedder: this.embedder });
-  }
+  /** Nothing to build: the archive is the index. */
+  async initialize(): Promise<void> {}
 
   health(): Record<string, unknown> {
     return {
       ok: true,
-      index: this.index.path,
-      semantic: true,
-      model: this.embedder.name,
-      answer: true,
+      retrieval: "tree",
+      conversations: knowledgeBase.count(this.knowledgeBaseDir),
+      answer: this.navigator !== null,
     };
-  }
-
-  async search(payload: Record<string, unknown>): Promise<SearchHit[]> {
-    const query = stringField(payload, "query").trim();
-    if (!query) return [];
-    const limit = Math.max(1, Math.min(50, Number(payload.limit ?? 10) || 10));
-    return this.index.search(query, {
-      limit,
-      embedder: this.embedder,
-      exact: boolField(payload, "exact"),
-      startDate: stringField(payload, "start") || null,
-      endDate: stringField(payload, "end") || null,
-    });
   }
 
   async answer(payload: Record<string, unknown>): Promise<AskResult> {
     const query = stringField(payload, "query").trim();
-    const exact = boolField(payload, "exact");
-    const rows = await this.search(payload);
-    const sessions = [...new Set(rows.map((row) => row.id))].sort();
-    // Nothing retrieved is a legitimate answer, not a model failure: there is
-    // no excerpt to hand the model.
-    if (!rows.length) {
+    if (!query) {
       return {
-        answer: "I could not find that in the knowledge base.",
-        sources: [],
-        sessions,
-        mode: "llm",
+        answer: "Ask a question about your conversations.",
+        sessions: [],
+        considered: [],
+        rejected: [],
+        backtracks: 0,
       };
     }
-    const blocks = answerBlocks(rows);
-    if (!blocks.length) {
+    if (!this.navigator) {
       throw new ModelUnavailableError(
-        "the retrieved excerpts were empty; there is nothing to answer from",
+        "this server was started without a language model; run `bun run dev` to ask questions",
       );
     }
-    const answer = (await this.answerer.ask(query, blocks, exact)).trim();
-    if (!answer) {
-      throw new ModelUnavailableError("the language model returned no answer");
-    }
+    const result = await askTree(query, {
+      root: this.knowledgeBaseDir,
+      navigator: this.navigator,
+    });
     return {
-      answer,
-      // Only the excerpts that fit the prompt were numbered, so [n] in the
-      // answer indexes this list.
-      sources: blocks.map((block) => block.hit),
-      sessions,
-      mode: "llm",
+      answer: result.answer,
+      sessions: result.hits.map((hit) => hit.id),
+      considered: result.considered,
+      rejected: result.rejected,
+      backtracks: result.backtracks,
     };
   }
 
-  async neural(
-    startDate: string | null,
-    endDate: string | null,
-  ): Promise<NeuralData> {
-    return this.index.neural({ startDate, endDate });
+  neural(): NeuralData {
+    return neuralMap(this.knowledgeBaseDir);
   }
 }
-
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function json(body: unknown, status = 200): Response {
   return Response.json(body, {
@@ -219,15 +187,7 @@ export function startServer(service: SearchService): WebServer {
           return json(service.health());
         }
         if (url.pathname === "/api/neural" && request.method === "GET") {
-          const start = url.searchParams.get("start");
-          const end = url.searchParams.get("end");
-          if (start && !DATE_RE.test(start)) {
-            return json({ error: "invalid start date" }, 400);
-          }
-          if (end && !DATE_RE.test(end)) {
-            return json({ error: "invalid end date" }, 400);
-          }
-          return json(await service.neural(start, end));
+          return json(service.neural());
         }
         if (
           url.pathname.startsWith("/api/conversation/") &&

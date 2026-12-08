@@ -72,7 +72,7 @@ async function postJson(
   return response.json();
 }
 
-function contentOf(payload: unknown): string {
+function messageContent(payload: unknown): string {
   if (
     typeof payload !== "object" ||
     payload === null ||
@@ -96,7 +96,18 @@ function contentOf(payload: unknown): string {
   if (typeof content !== "string") {
     throw new Error("inference response is missing message.content");
   }
-  return cleanText(content);
+  return content;
+}
+
+/**
+ * A JSON Schema the server enforces while decoding. Tokens that would break it
+ * are masked out, so the reply is valid JSON by construction — no fences, no
+ * preamble, no wrong types. It constrains shape only: a schema cannot make the
+ * content correct.
+ */
+export interface JsonSchema {
+  name: string;
+  schema: Record<string, unknown>;
 }
 
 export class InferenceClient {
@@ -143,7 +154,42 @@ export class InferenceClient {
       },
       timeoutMs,
     );
-    return contentOf(payload);
+    return cleanText(messageContent(payload));
+  }
+
+  /**
+   * Generate against a schema and return the parsed value. The server cannot
+   * emit anything outside the schema, so a parse failure means the server
+   * ignored `response_format` — a bug to surface, not to work around.
+   */
+  protected async generateJson<T>(
+    messages: unknown[],
+    maxTokens: number,
+    schema: JsonSchema,
+    timeoutMs = this.timeoutMs,
+  ): Promise<T> {
+    const payload = await postJson(
+      endpoint(this.url, "chat/completions"),
+      {
+        model: this.model,
+        messages,
+        max_tokens: maxTokens,
+        temperature: 0,
+        stream: false,
+        response_format: { type: "json_schema", json_schema: schema },
+      },
+      timeoutMs,
+    );
+    // Not cleanText: it collapses whitespace, which would corrupt JSON.
+    const text = messageContent(payload);
+    try {
+      return JSON.parse(text) as T;
+    } catch (error) {
+      throw new Error(
+        `model returned text outside the ${schema.name} schema: ${text.slice(0, 200)}`,
+        { cause: error },
+      );
+    }
   }
 
   private async summaryOnce(text: string): Promise<string> {
@@ -188,6 +234,19 @@ export class InferenceClient {
   /** Raw completion with an explicit prompt, for callers that own their own. */
   async askRaw(messages: unknown[], maxTokens: number): Promise<string> {
     return this.generate(messages, maxTokens, config.answerTimeoutMs);
+  }
+
+  /**
+   * Completion constrained to `schema`, returned already parsed. The server
+   * masks every token that would break the schema, so callers never have to
+   * dig JSON out of prose or tolerate a malformed reply.
+   */
+  async askJson<T>(
+    messages: unknown[],
+    maxTokens: number,
+    schema: JsonSchema,
+  ): Promise<T> {
+    return this.generateJson<T>(messages, maxTokens, schema, config.answerTimeoutMs);
   }
 
   async ask(
