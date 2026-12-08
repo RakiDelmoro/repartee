@@ -7,7 +7,7 @@
  * being re-summarized.
  */
 
-import { InferenceClient } from "./inference.ts";
+import { InferenceClient, type JsonSchema } from "./inference.ts";
 import { logger } from "./log.ts";
 
 const log = logger("keys");
@@ -60,38 +60,28 @@ export function normalizeKeys(raw: unknown): string[] {
   return out;
 }
 
-/** Pull the first JSON object out of a reply that may be wrapped in prose. */
-function parseJsonObject(text: string): Record<string, unknown> | null {
-  const start = text.indexOf("{");
-  if (start < 0) return null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < text.length; i += 1) {
-    const char = text[i]!;
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (char === "\\") escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-    if (char === '"') inString = true;
-    else if (char === "{") depth += 1;
-    else if (char === "}") {
-      depth -= 1;
-      if (depth === 0) {
-        try {
-          const parsed: unknown = JSON.parse(text.slice(start, i + 1));
-          return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-            ? (parsed as Record<string, unknown>)
-            : null;
-        } catch {
-          return null;
-        }
-      }
-    }
-  }
-  return null;
+/**
+ * The server enforces this while decoding, so the reply is always an object
+ * with a `keys` array of strings. It bounds the list length, which is the one
+ * thing a prompt cannot reliably do.
+ */
+export const KEY_SCHEMA: JsonSchema = {
+  name: "search_keys",
+  schema: {
+    type: "object",
+    properties: {
+      keys: {
+        type: "array",
+        items: { type: "string" },
+        maxItems: MAX_KEYS,
+      },
+    },
+    required: ["keys"],
+  },
+};
+
+interface KeysReply {
+  keys: string[];
 }
 
 /**
@@ -107,15 +97,15 @@ export async function extractKeys(
   const text = transcript.trim();
   if (!text) return [];
   try {
-    const reply = await client.askRaw(
+    const reply = await client.askJson<KeysReply>(
       [
         { role: "system", content: KEY_PROMPT },
         { role: "user", content: text.slice(0, 12_000) },
       ],
       384,
+      KEY_SCHEMA,
     );
-    const parsed = parseJsonObject(reply);
-    const keys = normalizeKeys(parsed?.keys);
+    const keys = normalizeKeys(reply.keys);
     if (keys.length) return keys;
     log.warn("key extraction returned nothing usable; falling back to transcript terms");
   } catch (error) {

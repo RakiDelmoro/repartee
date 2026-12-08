@@ -57,6 +57,7 @@ export interface EntryRow {
   path: string;
   summary: string;
   transcript?: string;
+  keys: string[];
 }
 
 export interface SearchHit {
@@ -84,6 +85,9 @@ export interface NeuralNode {
   segments: number;
   summary: string;
   cluster: number;
+  /** Normalised 0..1 position, assigned once on the server. */
+  x: number;
+  y: number;
 }
 
 export interface NeuralLink {

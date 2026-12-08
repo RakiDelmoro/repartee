@@ -225,6 +225,7 @@ export function entryRow(
     created_at: entry.createdAt,
     path,
     summary: entry.summary,
+    keys: entry.keys,
   };
   if (includeText) row.transcript = entry.transcript;
   return row;

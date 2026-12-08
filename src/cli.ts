@@ -69,16 +69,17 @@ async function worker(args: string[]): Promise<void> {
     transcribe: (path) => asr.transcribe(path),
     summarize: (text) => inference.summarize(text),
   };
-  const index = new Index(config.indexPath);
-  const embedder = new EmbeddingClient();
-  // Indexing one new conversation must not depend on the archive's size, so
-  // ingest that entry alone. `bun run index` stays the full repair path.
+  // Keys are extracted here, from the transcript, so the tree has its lexical
+  // anchors the moment the conversation is stored. There is no index to ingest.
   const onStored = async (entry: EntryRow): Promise<void> => {
-    await index.ingest(entry.path, { embedder });
+    const stored = knowledgeBase.read(entry.path);
+    const keys = await extractKeys(stored.transcript, inference);
+    if (!keys.length) {
+      throw new Error(`${entry.id}: no search keys could be extracted`);
+    }
+    knowledgeBase.write(root, { ...stored, keys }, true);
+    log.info(`${entry.id}: ${keys.length} keys`);
   };
-  if (!index.exists()) {
-    throw new Error(`no search index at ${index.path}; run \`bun run index\` once`);
-  }
   await runWorker({
     root,
     recordings,
@@ -92,16 +93,11 @@ async function worker(args: string[]): Promise<void> {
         );
         return false;
       }
-      // Both GPU servers gate the pipeline: the worker summarizes with omni
-      // and embeds with granite, so a conversation is only stored once both
-      // are answering.
-      const [llm, embeddings] = await Promise.all([
-        inference.health(),
-        embedder.health(),
-      ]);
+      // The language model summarizes and extracts keys, so a conversation is
+      // only stored once it is answering.
+      const llm = await inference.health();
       if (!llm) log.warn(`language model unavailable at ${inference.url}`);
-      if (!embeddings) log.warn(`embeddings unavailable at ${embedder.url}`);
-      return llm && embeddings;
+      return llm;
     },
     onStored,
   });
@@ -111,88 +107,28 @@ async function worker(args: string[]): Promise<void> {
 
 async function serve(args: string[]): Promise<void> {
   const parsed = valuesOf(args, {
-    index: { type: "string" },
     "knowledge-base": { type: "string" },
+    "no-ask": { type: "boolean" },
   });
   const root = resolve(text(parsed.values["knowledge-base"], config.knowledgeBaseDir));
-  const indexPath = resolve(text(parsed.values.index, config.indexPath));
-  const embedder = new EmbeddingClient();
-  const answerer = new InferenceClient();
-  // Fail at startup rather than per request: a UI that answers "model
-  // unavailable" on every query is harder to diagnose than a refusal to start.
-  const [llm, embeddings] = await Promise.all([
-    answerer.health(),
-    embedder.health(),
-  ]);
-  if (!llm) {
-    throw new Error(
-      `no language model at ${answerer.url}; start it with \`bun run dev:web\``,
-    );
+  // The graph needs no model, so `web` starts whether or not one is running.
+  // Question answering is attached only when the LLM answers, and `/health`
+  // reports which of the two you have.
+  let navigator: LlmNavigator | null = null;
+  if (!flag(parsed.values["no-ask"])) {
+    const client = new InferenceClient();
+    if (await client.health()) {
+      navigator = new LlmNavigator(client);
+    } else {
+      log.warn(
+        `no language model at ${client.url}; serving the graph only. ` +
+          "Run `bun run dev` for question answering.",
+      );
+    }
   }
-  if (!embeddings) {
-    throw new Error(
-      `no embeddings server at ${embedder.url}; start it with \`bun run dev:web\``,
-    );
-  }
-  const service = new SearchService({
-    indexPath,
-    knowledgeBaseDir: root,
-    embedder,
-    answerer,
-  });
+  const service = new SearchService({ knowledgeBaseDir: root, navigator });
   await service.initialize();
   startServer(service);
-}
-
-async function indexCommand(args: string[]): Promise<void> {
-  const parsed = valuesOf(args, {
-    "knowledge-base": { type: "string" },
-    index: { type: "string" },
-    rebuild: { type: "boolean" },
-  });
-  const root = resolve(text(parsed.values["knowledge-base"], config.knowledgeBaseDir));
-  const indexPath = resolve(text(parsed.values.index, config.indexPath));
-  const embedder = new EmbeddingClient();
-  if (!(await embedder.health())) {
-    throw new Error(
-      `no embeddings server at ${embedder.url}; an index without vectors is not searchable`,
-    );
-  }
-  const index = new Index(indexPath);
-  try {
-    print(
-      await index.build(root, {
-        embedder,
-        rebuild: flag(parsed.values.rebuild),
-      }),
-    );
-  } catch (error) {
-    log.error("index build failed", error);
-    process.exitCode = 1;
-  }
-}
-
-async function searchCommand(args: string[]): Promise<void> {
-  const parsed = valuesOf(args, {
-    limit: { type: "string" },
-    exact: { type: "boolean" },
-    start: { type: "string" },
-    end: { type: "string" },
-    index: { type: "string" },
-  });
-  const query = parsed.positionals.join(" ").trim();
-  if (!query) throw new Error("search needs a query");
-  const indexPath = resolve(text(parsed.values.index, config.indexPath));
-  const index = new Index(indexPath);
-  print(
-    await index.search(query, {
-      limit: numberValue(parsed.values.limit, 10),
-      embedder: new EmbeddingClient(),
-      exact: flag(parsed.values.exact),
-      startDate: text(parsed.values.start, "") || null,
-      endDate: text(parsed.values.end, "") || null,
-    }),
-  );
 }
 
 async function keysCommand(args: string[]): Promise<void> {
@@ -272,9 +208,10 @@ async function main(): Promise<void> {
         "  tree <q>       query by walking the knowledge-base tree",
         "  conversations  list recent conversations",
         "  show <id>      print one conversation",
-        "  process <wav>  process one recording",
+        "  process <wav>  alias for to-knowledge-base",
         "  transcribe <wav>  print one transcript",
         "",
+        "models: bun run load-models | bun run unload-models",
         "development: bun run dev",
       ].join("\n"),
     );
@@ -316,14 +253,30 @@ async function main(): Promise<void> {
     print(row ?? { error: "not found", id });
     return;
   }
-  if (command === "process") {
+  if (command === "process" || command === "to-knowledge-base") {
     const parsed = valuesOf(rest, {
       "knowledge-base": { type: "string" },
       force: { type: "boolean" },
     });
     const audio = parsed.positionals[0];
-    if (!audio) throw new Error("process needs a WAV path");
+    if (!audio) throw new Error(`${command} needs a WAV path`);
+    const root = resolve(
+      text(parsed.values["knowledge-base"], config.knowledgeBaseDir),
+    );
+    const force = flag(parsed.values.force);
     ensureDirs();
+
+    // The id is the filename, so the same recording always maps to the same
+    // entry. Skip before touching a model: re-reading a stored conversation
+    // must not cost a transcription or a summary.
+    const sessionId = basename(resolve(audio)).replace(/\.[^.]+$/, "");
+    if (!force && knowledgeBase.exists(root, sessionId)) {
+      const stored = knowledgeBase.get(root, sessionId);
+      log.info(`${sessionId} is already in the knowledge base; skipping`);
+      print({ skipped: "already stored", id: sessionId, ...stored });
+      return;
+    }
+
     const asr = new CohereTranscriber();
     const inference = new InferenceClient();
     try {
@@ -333,10 +286,16 @@ async function main(): Promise<void> {
           transcribe: (path) => asr.transcribe(path),
           summarize: (text) => inference.summarize(text),
         },
-        resolve(text(parsed.values["knowledge-base"], config.knowledgeBaseDir)),
-        { force: flag(parsed.values.force) },
+        root,
+        { force },
       );
-      print(row);
+      // Keys are what the tree navigates by, so a conversation without them is
+      // unreachable; treat a failure here as a failed job, not a stored entry.
+      const stored = knowledgeBase.read(row.path);
+      const keys = await extractKeys(stored.transcript, inference);
+      if (!keys.length) throw new Error(`${row.id}: no search keys extracted`);
+      knowledgeBase.write(root, { ...stored, keys }, true);
+      print({ ...row, keys });
     } finally {
       await asr.close();
     }

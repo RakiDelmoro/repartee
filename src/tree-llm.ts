@@ -1,31 +1,38 @@
 /**
  * LLM-backed tree navigator.
  *
- * A 1.7B model is a weak ranker, so every decision here is made as easy as
+ * A small model is a weak ranker, so every decision here is made as easy as
  * possible: it chooses from a numbered list rather than emitting free-form
- * queries, it is asked for JSON it can be parsed out of, and a malformed
- * answer degrades to the first `limit` nodes instead of failing the query.
+ * queries, and every structured reply is constrained by a JSON Schema the
+ * server enforces while decoding. A malformed reply is therefore impossible,
+ * which removes the parse-and-fallback paths this used to need.
+ *
+ * What a schema cannot do is make the content right: it guarantees that `n` is
+ * an integer, not that the model picked the right item.
  */
 
-import { InferenceClient } from "./inference.ts";
+import { InferenceClient, type JsonSchema } from "./inference.ts";
 import { logger } from "./log.ts";
 import { formatNodes, type Navigator, type TreeHit, type TreeNode } from "./tree.ts";
 
 const log = logger("tree-llm");
 
+/**
+ * The wording matters more than it looks. Asking a model to "pick the items
+ * most likely to contain the answer" invites it to filter, and a cautious model
+ * then returns an empty list even when one item obviously matches. Asking it to
+ * *rank* and always return a fixed count removes the option to decline, which
+ * is what made this prompt work on both a 1.7B and a 4B model.
+ */
 export const CHOOSE_PROMPT =
-  "You choose which items to open to answer a question. You are given " +
-  "numbered items, each with search keys and maybe a summary. Pick the items " +
-  "most likely to contain the answer. Reply with JSON only, no prose: " +
-  '{"choices":[{"n":1,"why":"short reason"}]}. Use the item numbers. ' +
-  "Pick only items that plausibly relate; if none do, reply " +
-  '{"choices":[]}.';
+  "Rank the numbered items by how well their search keys match the question. " +
+  "Return the top 3 as choices, best first, with a short reason each. " +
+  "You must always return exactly 3 choices, never an empty list.";
 
 export const VERIFY_PROMPT =
-  "You check whether a transcript answers a question. Reply with JSON only: " +
-  '{"answers":true,"why":"short reason"}. Use answers:true only when the ' +
-  "transcript really contains the answer, not merely a related topic. Use " +
-  "answers:false when it does not, and say what it is about instead.";
+  "You check whether a transcript answers a question. Use answers:true only " +
+  "when the transcript really contains the answer, not merely a related topic. " +
+  "Use answers:false when it does not, and say what it is about instead.";
 
 export const TREE_ANSWER_PROMPT =
   "You answer questions about the user's recorded conversations. Use only " +
@@ -33,48 +40,56 @@ export const TREE_ANSWER_PROMPT =
   "excerpts do not answer the question, say so plainly. Do not invent " +
   "details, names, or numbers. Answer in a few sentences.";
 
-interface Choice {
-  n?: unknown;
-  why?: unknown;
+/** How many candidates one level may return, whatever the beam asks for. */
+const MAX_CHOICES = 8;
+/**
+ * Reason strings are capped in the schema, not just in the prompt. An unbounded
+ * string lets the model ramble until it hits max_tokens mid-JSON, and truncated
+ * JSON is unparseable — the grammar cannot help once the budget runs out.
+ */
+const MAX_REASON_CHARS = 160;
+
+export const CHOICE_SCHEMA: JsonSchema = {
+  name: "tree_choice",
+  schema: {
+    type: "object",
+    properties: {
+      choices: {
+        type: "array",
+        maxItems: MAX_CHOICES,
+        items: {
+          type: "object",
+          properties: {
+            n: { type: "integer" },
+            why: { type: "string", maxLength: MAX_REASON_CHARS },
+          },
+          required: ["n", "why"],
+        },
+      },
+    },
+    required: ["choices"],
+  },
+};
+
+export const VERDICT_SCHEMA: JsonSchema = {
+  name: "tree_verdict",
+  schema: {
+    type: "object",
+    properties: {
+      answers: { type: "boolean" },
+      why: { type: "string", maxLength: MAX_REASON_CHARS },
+    },
+    required: ["answers", "why"],
+  },
+};
+
+interface ChoiceReply {
+  choices: Array<{ n: number; why: string }>;
 }
 
-interface Verdict {
-  answers?: unknown;
-  why?: unknown;
-}
-
-/** Pull the first JSON object out of a reply that may be wrapped in prose. */
-export function parseJsonObject(text: string): Record<string, unknown> | null {
-  const start = text.indexOf("{");
-  if (start < 0) return null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < text.length; i += 1) {
-    const char = text[i]!;
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (char === "\\") escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-    if (char === '"') inString = true;
-    else if (char === "{") depth += 1;
-    else if (char === "}") {
-      depth -= 1;
-      if (depth === 0) {
-        try {
-          const parsed: unknown = JSON.parse(text.slice(start, i + 1));
-          return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-            ? (parsed as Record<string, unknown>)
-            : null;
-        } catch {
-          return null;
-        }
-      }
-    }
-  }
-  return null;
+interface VerdictReply {
+  answers: boolean;
+  why: string;
 }
 
 /** Words that appear in almost any window, so they must not steer it. */
@@ -159,39 +174,37 @@ export class LlmNavigator implements Navigator {
     limit: number,
   ): Promise<{ id: string; reason: string }[]> {
     if (!nodes.length || limit <= 0) return [];
-    const text = await this.client.askRaw(
+    const reply = await this.client.askJson<ChoiceReply>(
       [
         { role: "system", content: CHOOSE_PROMPT },
         {
           role: "user",
           content:
             `Question: ${question}\n\nItems:\n${formatNodes(nodes)}\n\n` +
-            `Pick up to ${limit} items. JSON only.`,
+            `Pick up to ${limit} items.`,
         },
       ],
       256,
+      CHOICE_SCHEMA,
     );
-    const parsed = parseJsonObject(text);
-    const choices = Array.isArray(parsed?.choices) ? (parsed.choices as Choice[]) : [];
     const out: { id: string; reason: string }[] = [];
-    for (const choice of choices) {
-      const index = Number(choice.n) - 1;
-      if (!Number.isInteger(index) || index < 0 || index >= nodes.length) continue;
+    for (const choice of reply.choices) {
+      // The schema guarantees an integer, not one that is in range.
+      const index = choice.n - 1;
+      if (index < 0 || index >= nodes.length) continue;
       const node = nodes[index]!;
       if (out.some((picked) => picked.id === node.id)) continue;
-      out.push({
-        id: node.id,
-        reason: typeof choice.why === "string" ? choice.why : "chosen",
-      });
+      out.push({ id: node.id, reason: choice.why });
       if (out.length >= limit) break;
     }
     if (!out.length) {
-      // A model that answers with prose instead of JSON must not silently end
-      // the search: fall back to the listed order, which is date order.
-      log.warn(`tree: navigator returned no usable choice; taking the first ${limit}`);
+      // An empty list means the model declined every candidate, which the
+      // prompt now forbids. Opening the listed order beats ending the search:
+      // leaf verification is what decides whether a node was worth reading.
+      log.warn("tree: navigator returned no choice; taking the listed order");
       return nodes
         .slice(0, limit)
-        .map((node) => ({ id: node.id, reason: "fallback: listed order" }));
+        .map((node) => ({ id: node.id, reason: "no choice returned; listed order" }));
     }
     return out;
   }
@@ -200,28 +213,18 @@ export class LlmNavigator implements Navigator {
     question: string,
     transcript: string,
   ): Promise<{ answers: boolean; reason: string }> {
-    const text = await this.client.askRaw(
+    const reply = await this.client.askJson<VerdictReply>(
       [
         { role: "system", content: VERIFY_PROMPT },
         {
           role: "user",
-          content: `Question: ${question}\n\nTranscript:\n${excerptAround(question, transcript)}\n\nJSON only.`,
+          content: `Question: ${question}\n\nTranscript:\n${excerptAround(question, transcript)}`,
         },
       ],
       128,
+      VERDICT_SCHEMA,
     );
-    const parsed = parseJsonObject(text) as Verdict | null;
-    if (!parsed || typeof parsed.answers !== "boolean") {
-      // Refusing to read a leaf because the verdict was unparseable would lose
-      // a real answer, so treat it as worth reading and let the answer step
-      // decide.
-      log.warn("tree: unparseable verify verdict; treating the leaf as relevant");
-      return { answers: true, reason: "verdict unparseable; kept" };
-    }
-    return {
-      answers: parsed.answers,
-      reason: typeof parsed.why === "string" ? parsed.why : "",
-    };
+    return { answers: reply.answers, reason: reply.why };
   }
 
   async answer(question: string, hits: TreeHit[]): Promise<string> {
