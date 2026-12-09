@@ -198,7 +198,10 @@ export function neuralMap(
     // The vector path counted indexed chunks; without an index the number that
     // means something is how many keys the conversation carries.
     segments: entry.keys.length,
-    summary: entry.summary.slice(0, 180),
+    // The whole summary, not a slice. Summaries run to 2500 characters, and
+    // cutting them here truncated mid-word ("DCDCs (Direct") before the tooltip
+    // could even clamp them. The client decides how much to show.
+    summary: entry.summary,
     cluster: clusterOf.get(entry.id) ?? 0,
     x: 0,
     y: 0,

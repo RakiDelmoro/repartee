@@ -233,10 +233,10 @@ body {
   font-size: 12px;
   line-height: 1.5;
   color: #c4d3e2;
-  display: -webkit-box;
-  -webkit-line-clamp: 4;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  /* No line clamp: the text is already cut on a sentence boundary and says how
+     much was left out, so clamping here would only hide the rest of a sentence. */
+  max-width: 340px;
+  overflow-wrap: anywhere;
 }
 
 .graph-hud {

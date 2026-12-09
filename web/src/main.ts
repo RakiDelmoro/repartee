@@ -362,6 +362,30 @@ function nodeAt(px: number, py: number): GraphNode | null {
   return best;
 }
 
+/** How much of a summary the tooltip shows before it offers the rest. */
+const TIP_SUMMARY_CHARS = 420;
+
+/**
+ * The start of a summary, cut on a boundary.
+ *
+ * A raw character slice ends mid-word ("DCDCs (Direct"), and a CSS line clamp
+ * hides the rest with no way to reach it. This cuts at the last sentence end,
+ * or failing that the last space, and says how much was left out.
+ */
+function summaryExcerpt(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat.length <= TIP_SUMMARY_CHARS) return flat;
+  const head = flat.slice(0, TIP_SUMMARY_CHARS);
+  const sentence = Math.max(
+    head.lastIndexOf(". "),
+    head.lastIndexOf("? "),
+    head.lastIndexOf("! "),
+  );
+  const cut = sentence > TIP_SUMMARY_CHARS / 2 ? sentence + 1 : head.lastIndexOf(" ");
+  const kept = cut > 0 ? head.slice(0, cut) : head;
+  return `${kept} … (+${flat.length - kept.length} chars, double-click to read)`;
+}
+
 function showTip(node: GraphNode, x: number, y: number) {
   tip.innerHTML = "";
   const title = document.createElement("div");
@@ -377,7 +401,7 @@ function showTip(node: GraphNode, x: number, y: number) {
   if (node.summary) {
     const body = document.createElement("div");
     body.className = "neural-tip-body";
-    body.textContent = node.summary;
+    body.textContent = summaryExcerpt(node.summary);
     tip.appendChild(body);
   }
   tip.classList.add("show");
