@@ -49,14 +49,29 @@ export const config = {
   /** CPU threads for the ASR host; 0 lets the library pick. */
   asrThreads: numberEnv("REPARTEE_ASR_THREADS", 0),
   /**
-   * cpu | cuda | auto. CUDA measured ~10x faster on encode+decode, but it
-   * competes with the language models for VRAM, so cpu stays the default.
+   * cuda only. CUDA measured ~10x faster on encode+decode (0.8 s vs 17.6 s on a
+   * 60 s excerpt), and a CPU fallback would silently make a long recording take
+   * minutes instead of seconds. Set REPARTEE_ASR_BACKEND=cpu to override
+   * deliberately; there is no automatic fallback.
    */
-  asrBackend: env("REPARTEE_ASR_BACKEND", "cpu"),
+  asrBackend: env("REPARTEE_ASR_BACKEND", "cuda"),
   /** ISO code, or "auto" to let the model detect the language. */
   asrLanguage: env("REPARTEE_ASR_LANGUAGE", "en"),
   /** "verbatim" keeps fillers and repetitions; "clean" removes them. */
   asrStyle: env("REPARTEE_ASR_STYLE", "verbatim"),
+  /**
+   * Seconds to drop from the end of a recording before transcribing it.
+   *
+   * The firmware records every block while a session is open and closes it only
+   * after 60 s of continuous non-speech, so every recording ends with about a
+   * minute of room tone. Measured on a real session: speech sits at -33 to
+   * -37 dB and the tail at -39 to -43 dB, stable for the full minute.
+   *
+   * The WAV on disk is never touched; only what reaches the ASR model is
+   * shortened, which saves roughly two chunks of wasted transcription per
+   * recording. 0 disables the trim.
+   */
+  asrTrimTailSeconds: numberEnv("REPARTEE_ASR_TRIM_TAIL_SECONDS", 57),
   summaryEnabled: boolEnv("REPARTEE_SUMMARY", true),
   summaryMaxChars: 24_000,
   summaryMaxTokens: 900,

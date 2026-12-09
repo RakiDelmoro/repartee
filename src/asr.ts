@@ -307,6 +307,29 @@ class AsrHost {
 }
 
 /**
+ * Drop the last `seconds` of a recording, defaulting to the configured value.
+ *
+ * The firmware keeps a session open for 60 s of continuous non-speech before
+ * closing it, so every recording ends with about a minute of room tone. The
+ * caller must guarantee the recording came from that firmware: a recording
+ * made before it closed after 2 s, and cutting 57 s from one of those would
+ * delete real speech.
+ *
+ * A recording shorter than the trim is emptied, not skipped. That is
+ * deliberate: a session only opens after speech, so a file this short holds
+ * nothing worth transcribing, and keeping the guard would only preserve noise.
+ */
+export function trimTail(
+  samples: Float32Array,
+  sampleRate: number,
+  seconds: number = config.asrTrimTailSeconds,
+): Float32Array {
+  const drop = Math.floor(seconds * sampleRate);
+  if (drop <= 0) return samples;
+  return samples.subarray(0, Math.max(0, samples.length - drop));
+}
+
+/**
  * Speech-to-text through the resident ASR host.
  *
  * Audio is cut into pause-aligned chunks and every chunk of a recording is
@@ -322,6 +345,7 @@ export class CohereTranscriber {
   readonly threads: number;
   readonly style: string;
   readonly backend: string;
+  readonly trimSeconds: number;
   private readonly host: AsrHost;
 
   constructor(
@@ -334,6 +358,7 @@ export class CohereTranscriber {
       threads?: number;
       style?: string;
       backend?: string;
+      trimSeconds?: number;
     } = {},
   ) {
     this.binary = options.binary ?? config.asrBinary;
@@ -344,6 +369,7 @@ export class CohereTranscriber {
     this.threads = options.threads ?? config.asrThreads;
     this.style = options.style ?? config.asrStyle;
     this.backend = options.backend ?? config.asrBackend;
+    this.trimSeconds = options.trimSeconds ?? config.asrTrimTailSeconds;
     this.host = new AsrHost(
       this.binary,
       this.model,
@@ -374,11 +400,18 @@ export class CohereTranscriber {
     }
 
     const started = performance.now();
-    const { samples, sampleRate } = await loadAudioFile(path);
-    const durationS = samples.length / sampleRate;
+    const loaded = await loadAudioFile(path);
+    const durationS = loaded.samples.length / loaded.sampleRate;
+    // Drop the firmware's closing minute of room tone before chunking. The WAV
+    // on disk keeps the full recording; only this copy is shortened.
+    const samples = trimTail(loaded.samples, loaded.sampleRate, this.trimSeconds);
+    const keptS = samples.length / loaded.sampleRate;
+    const sampleRate = loaded.sampleRate;
     const chunks = planChunks(samples, sampleRate, this.chunkSeconds);
     log.info(
-      `${path}: ${durationS.toFixed(2)} s, ${chunks.length} chunk(s) of <=${this.chunkSeconds} s`,
+      `${path}: ${durationS.toFixed(2)} s` +
+        (keptS < durationS ? `, transcribing ${keptS.toFixed(2)} s` : "") +
+        `, ${chunks.length} chunk(s) of <=${this.chunkSeconds} s`,
     );
 
     const dir = mkdtempSync(join(tmpdir(), "repartee-asr-"));

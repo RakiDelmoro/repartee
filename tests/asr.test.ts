@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 
 import { encodeWav } from "../src/audio.ts";
-import { CohereTranscriber } from "../src/asr.ts";
+import { CohereTranscriber, trimTail } from "../src/asr.ts";
 
 /**
  * The line protocol of `native/asr-host`: a `ready` event, then one row per
@@ -102,6 +102,7 @@ describe("asr", () => {
       binary: host,
       model: MODEL,
       chunkSeconds: 1,
+      trimSeconds: 0,
     });
     try {
       // 2.5 s of silence at 16 kHz: three chunks at a 1 s limit.
@@ -120,6 +121,7 @@ describe("asr", () => {
       binary: host,
       model: MODEL,
       chunkSeconds: 60,
+      trimSeconds: 0,
     });
     try {
       const first = await asr.transcribe(fixture(1));
@@ -140,6 +142,7 @@ describe("asr", () => {
       binary: host,
       model: MODEL,
       chunkSeconds: 60,
+      trimSeconds: 0,
     });
     try {
       await expect(asr.transcribe(fixture(1))).rejects.toThrow(
@@ -159,6 +162,7 @@ describe("asr", () => {
       binary: host,
       model: MODEL,
       chunkSeconds: 60,
+      trimSeconds: 0,
     });
     try {
       await expect(asr.transcribe(fixture(1))).rejects.toThrow(/truncated/);
@@ -175,11 +179,43 @@ describe("asr", () => {
       binary: host,
       model: MODEL,
       chunkSeconds: 60,
+      trimSeconds: 0,
     });
     try {
       await expect(asr.transcribe(fixture(1))).rejects.toThrow(/bad header/);
     } finally {
       await asr.close();
     }
+  });
+});
+
+describe("trimTail", () => {
+  /** One second of audio at the given rate, filled with a recognisable value. */
+  function tone(seconds: number, rate = 16_000): Float32Array {
+    return new Float32Array(seconds * rate).fill(0.5);
+  }
+
+  test("drops the configured tail and keeps the head", () => {
+    const trimmed = trimTail(tone(100), 16_000, 57);
+    expect(trimmed.length).toBe(43 * 16_000);
+    expect(trimmed[0]).toBe(0.5);
+  });
+
+  test("empties a recording shorter than the trim", () => {
+    // Deliberate: a session only opens after speech, so a file this short
+    // holds nothing worth transcribing.
+    expect(trimTail(tone(30), 16_000, 57).length).toBe(0);
+  });
+
+  test("leaves the recording alone when the trim is zero", () => {
+    const samples = tone(100);
+    expect(trimTail(samples, 16_000, 0).length).toBe(samples.length);
+  });
+
+  test("cuts whole seconds, not samples", () => {
+    // A rate that does not divide evenly must still drop a whole number of
+    // seconds rather than rounding into the kept audio.
+    const trimmed = trimTail(tone(100, 22_050), 22_050, 57);
+    expect(trimmed.length).toBe(43 * 22_050);
   });
 });
