@@ -1,116 +1,129 @@
-type TopicCluster = {
-  id: number;
-  count: number;
-  label: string;
-};
+/**
+ * Knowledge-graph view.
+ *
+ * Two properties matter more than anything else here, because the archive
+ * grows without bound:
+ *
+ *   - Layout is computed once on the server, not simulated per frame. An O(n^2)
+ *     force simulation is fine at 12 nodes and unusable at 5000.
+ *   - Only nodes inside the viewport are drawn, and only labels for the nodes
+ *     that are large enough on screen to read. Frame cost tracks what is
+ *     visible, not what exists.
+ */
 
 type NeuralNodeData = {
   id: string;
   label: string;
+  started_at: string | null;
+  duration_s: number | null;
   segments: number;
   summary: string;
   cluster: number;
-};
-
-type GraphLink = {
-  source: string;
-  target: string;
-  weight: number;
-  kind: string;
-};
-
-type NeuralData = {
-  nodes: NeuralNodeData[];
-  links: GraphLink[];
-  clusters: TopicCluster[];
-};
-
-type NeuralNode = {
-  id: string;
-  kind: "session" | "cluster";
-  label: string;
-  cluster: number;
-  clusterLabel: string;
-  segments: number;
-  radius: number;
-  summary: string;
+  /** Normalised 0..1 position, assigned server-side. */
   x: number;
   y: number;
-  vx: number;
-  vy: number;
 };
 
-type Hit = {
+type NeuralLink = { source: string; target: string; weight: number; kind: string };
+type TopicCluster = { id: number; count: number; label: string };
+type NeuralData = {
+  nodes: NeuralNodeData[];
+  links: NeuralLink[];
+  clusters: TopicCluster[];
+  days: string[];
+};
+
+type Conversation = {
   id: string;
-  kind: string;
-  snippet: string;
+  device: string | null;
   started_at: string | null;
-  matched_by: string;
+  ended_at: string | null;
+  duration_s: number | null;
+  language: string | null;
+  model: string | null;
+  audio: string | null;
+  status: string;
+  summary: string;
+  transcript?: string;
+  keys?: string[];
 };
 
-type AnswerPayload = {
-  answer: string;
-  sources: Hit[];
-  sessions: string[];
+type GraphNode = NeuralNodeData & {
+  /** World-space position, in graph units. */
+  wx: number;
+  wy: number;
+  radius: number;
+  clusterLabel: string;
+  /** Screen-space, recomputed each frame. */
+  sx: number;
+  sy: number;
+  sr: number;
+  visible: boolean;
 };
-
-type Turn =
-  | { role: "user"; text: string }
-  | { role: "assistant"; payload: AnswerPayload };
-
-const CHAT_STORAGE_KEY = "repartee.chat.v1";
-const MAX_TURNS = 40;
 
 const CLUSTER_COLORS = [
-  "#7aa8c4",
+  "#55e7ff",
   "#a78bfa",
-  "#f2c46d",
-  "#ff8fab",
+  "#6ef2b5",
+  "#ff6b9d",
+  "#ffd166",
   "#9bb7ff",
   "#6ee7d8",
+  "#f2c46d",
 ];
+
+const WORLD = 2000;
+const MIN_SCALE = 0.12;
+const MAX_SCALE = 6;
+/** Past this many visible labels, only the largest are drawn. */
+const LABEL_BUDGET = 60;
+/** Node radius in world units; grows with the square root of key count. */
+const RADIUS_BASE = 16;
+const RADIUS_PER_KEY = 5;
+/** Labels are drawn for any node at least this large on screen. */
+const LABEL_MIN_RADIUS = 5;
 
 const $ = <T extends HTMLElement>(selector: string): T =>
   document.querySelector(selector) as T;
 
 const canvas = $<HTMLCanvasElement>("#neural");
 const ctx = canvas.getContext("2d")!;
-const messages = $<HTMLDivElement>("#messages");
-const form = $<HTMLFormElement>("#query-form");
-const queryInput = $<HTMLInputElement>("#query");
-const exactToggle = $<HTMLInputElement>("#exact");
 const status = $<HTMLDivElement>("#status");
 const statusText = $<HTMLSpanElement>("#status-text");
 const graphCount = $<HTMLSpanElement>("#graph-count");
-const startDateInput = $<HTMLInputElement>("#start-date");
-const endDateInput = $<HTMLInputElement>("#end-date");
-const applyRange = $<HTMLButtonElement>("#apply-range");
-const clearRange = $<HTMLButtonElement>("#clear-range");
-const clearFocus = $<HTMLButtonElement>("#clear-focus");
-const clearChat = $<HTMLButtonElement>("#clear-chat");
 const legend = $<HTMLDivElement>("#neural-legend");
 const tip = $<HTMLDivElement>("#neural-tip");
 const drawer = $<HTMLElement>("#drawer");
 const drawerBody = $<HTMLDivElement>("#drawer-body");
+const clearFocus = $<HTMLButtonElement>("#clear-focus");
 
-let neuralData: NeuralData = { nodes: [], links: [], clusters: [] };
-let neuralNodes: NeuralNode[] = [];
-let neuralLinks: GraphLink[] = [];
-let hitSessions = new Set<string>();
-let manualHits: Set<string> | null = null;
-let turns: Turn[] = [];
-let activeRange: { start: string | null; end: string | null } = {
-  start: null,
-  end: null,
-};
-let hoveredNeural: NeuralNode | null = null;
-let clickTimer: ReturnType<typeof setTimeout> | null = null;
+let data: NeuralData = { nodes: [], links: [], clusters: [], days: [] };
+let nodes: GraphNode[] = [];
+let nodeById = new Map<string, GraphNode>();
+let links: NeuralLink[] = [];
+let focused: string | null = null;
+let hovered: GraphNode | null = null;
+
 let width = 0;
 let height = 0;
 let dpr = 1;
+/** View transform: screen = world * scale + offset. */
+let scale = 1;
+let offsetX = 0;
+let offsetY = 0;
+
+let dragging = false;
+let dragMoved = false;
+let dragStartX = 0;
+let dragStartY = 0;
+let dragOriginX = 0;
+let dragOriginY = 0;
+/** A pending single-click, so a double click can cancel it. */
+type ClickTimer = ReturnType<typeof setTimeout>;
+let clickTimer: ClickTimer | undefined;
 
 function clusterColor(clusterId: number): string {
-  return CLUSTER_COLORS[clusterId % CLUSTER_COLORS.length];
+  return CLUSTER_COLORS[clusterId % CLUSTER_COLORS.length]!;
 }
 
 function fmtDate(value: string | null): string {
@@ -128,237 +141,220 @@ function resize() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 
-function buildNeural() {
-  neuralNodes = neuralData.nodes.map((node, index) => {
-    const angle = (index / Math.max(1, neuralData.nodes.length)) * Math.PI * 2;
-    return {
-      id: node.id,
-      kind: "session",
-      label: node.label,
-      cluster: node.cluster,
-      clusterLabel: neuralData.clusters.find((item) => item.id === node.cluster)?.label ?? "topic",
-      segments: node.segments,
-      radius: 10 + Math.sqrt(Math.max(1, node.segments)) * 1.7,
-      summary: node.summary,
-      x: 0.5 + Math.cos(angle) * 0.22,
-      y: 0.5 + Math.sin(angle) * 0.22,
-      vx: 0,
-      vy: 0,
-    };
-  });
-  for (const cluster of neuralData.clusters) {
-    const angle = (cluster.id / Math.max(1, neuralData.clusters.length)) * Math.PI * 2;
-    neuralNodes.push({
-      id: `hub-${cluster.id}`,
-      kind: "cluster",
-      label: cluster.label,
-      cluster: cluster.id,
-      clusterLabel: cluster.label,
-      segments: cluster.count,
-      radius: 8 + Math.sqrt(cluster.count) * 1.2,
-      summary: `${cluster.count} transcript segments across the archive`,
+function build() {
+  const labelByCluster = new Map(data.clusters.map((c) => [c.id, c.label]));
+  nodes = data.nodes.map((node) => ({
+    ...node,
+    wx: node.x * WORLD,
+    wy: node.y * WORLD,
+    radius: RADIUS_BASE + Math.sqrt(Math.max(1, node.segments)) * RADIUS_PER_KEY,
+    clusterLabel: labelByCluster.get(node.cluster) ?? "topic",
+    sx: 0,
+    sy: 0,
+    sr: 0,
+    visible: false,
+  }));
+  nodeById = new Map(nodes.map((node) => [node.id, node]));
+  // A link whose endpoint is missing would throw mid-frame; drop it instead.
+  links = data.links.filter(
+    (link) => nodeById.has(link.source) && nodeById.has(link.target),
+  );
+}
 
-      x: 0.5 + Math.cos(angle) * 0.09,
-      y: 0.5 + Math.sin(angle) * 0.09,
-      vx: 0,
-      vy: 0,
-    });
+/** Centre the whole graph in view with a small margin. */
+function fit() {
+  if (!nodes.length) return;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const node of nodes) {
+    minX = Math.min(minX, node.wx - node.radius);
+    maxX = Math.max(maxX, node.wx + node.radius);
+    minY = Math.min(minY, node.wy - node.radius);
+    maxY = Math.max(maxY, node.wy + node.radius);
   }
-  neuralLinks = neuralData.links.map((link) => ({ ...link }));
-  for (const node of neuralNodes) {
-    if (node.kind === "session") {
-      neuralLinks.push({
-        source: node.id,
-        target: `hub-${node.cluster}`,
-        weight: 0.4,
-        kind: "member",
-      });
-    }
+  const spanX = Math.max(1, maxX - minX);
+  const spanY = Math.max(1, maxY - minY);
+  const margin = 64;
+  scale = Math.max(
+    MIN_SCALE,
+    Math.min((width - margin * 2) / spanX, (height - margin * 2) / spanY),
+  );
+  offsetX = width / 2 - ((minX + maxX) / 2) * scale;
+  offsetY = height / 2 - ((minY + maxY) / 2) * scale;
+}
+
+function zoomAt(px: number, py: number, factor: number) {
+  const next = Math.max(MIN_SCALE, Math.min(MAX_SCALE, scale * factor));
+  const ratio = next / scale;
+  offsetX = px - (px - offsetX) * ratio;
+  offsetY = py - (py - offsetY) * ratio;
+  scale = next;
+}
+
+/** A node never shrinks below this on screen, however far you zoom out. */
+const MIN_SCREEN_RADIUS = 5;
+
+function project() {
+  for (const node of nodes) {
+    node.sx = node.wx * scale + offsetX;
+    node.sy = node.wy * scale + offsetY;
+    // Radius follows the zoom but never collapses: at fit scale a world-space
+    // radius of 16 is only a few pixels, which reads as a dot rather than a
+    // node, and makes labels impossible to place.
+    node.sr = Math.max(MIN_SCREEN_RADIUS, node.radius * scale);
+    node.visible =
+      node.sx + node.sr > 0 &&
+      node.sx - node.sr < width &&
+      node.sy + node.sr > 0 &&
+      node.sy - node.sr < height;
   }
 }
 
-function stepNeural() {
-  for (const node of neuralNodes) {
-    node.vx += (0.5 - node.x) * 0.0032;
-    node.vy += (0.5 - node.y) * 0.0032;
+function neighbourIds(id: string): Set<string> {
+  const out = new Set<string>([id]);
+  for (const link of links) {
+    if (link.source === id) out.add(link.target);
+    else if (link.target === id) out.add(link.source);
   }
-  for (let i = 0; i < neuralNodes.length; i++) {
-    for (let j = i + 1; j < neuralNodes.length; j++) {
-      const a = neuralNodes[i];
-      const b = neuralNodes[j];
-      let dx = b.x - a.x;
-      let dy = b.y - a.y;
-      let distance = Math.hypot(dx, dy);
-      if (distance < 0.001) {
-        dx = Math.random() - 0.5;
-        dy = Math.random() - 0.5;
-        distance = Math.hypot(dx, dy);
-      }
-      const force = 0.000014 / (distance * distance + 0.0005);
-      const ux = dx / distance;
-      const uy = dy / distance;
-      a.vx -= ux * force;
-      a.vy -= uy * force;
-      b.vx += ux * force;
-      b.vy += uy * force;
-    }
+  return out;
+}
+
+function draw() {
+  ctx.clearRect(0, 0, width, height);
+  project();
+
+  const highlight = focused ? neighbourIds(focused) : null;
+  const dimOthers = highlight !== null;
+
+  // Links first, so nodes sit on top. Only those with a visible endpoint.
+  ctx.lineWidth = 1;
+  for (const link of links) {
+    const a = nodeById.get(link.source)!;
+    const b = nodeById.get(link.target)!;
+    if (!a.visible && !b.visible) continue;
+    const active = !dimOthers || (highlight.has(a.id) && highlight.has(b.id));
+    ctx.globalAlpha = active ? 0.18 + link.weight * 0.5 : 0.05;
+    ctx.strokeStyle = clusterColor(a.cluster);
+    ctx.beginPath();
+    ctx.moveTo(a.sx, a.sy);
+    ctx.lineTo(b.sx, b.sy);
+    ctx.stroke();
   }
-  const byId = new Map(neuralNodes.map((node) => [node.id, node]));
-  for (const link of neuralLinks) {
-    const a = byId.get(link.source);
-    const b = byId.get(link.target);
-    if (!a || !b) continue;
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const distance = Math.hypot(dx, dy) || 1;
-    const target = a.kind === "cluster" || b.kind === "cluster" ? 0.12 : 0.17;
-    const force =
-      (distance - target) * 0.009 * (a.kind === "cluster" || b.kind === "cluster" ? 0.75 : 1);
-    const ux = dx / distance;
-    const uy = dy / distance;
-    a.vx += ux * force;
-    a.vy += uy * force;
-    b.vx -= ux * force;
-    b.vy -= uy * force;
+  ctx.globalAlpha = 1;
+
+  for (const node of nodes) {
+    if (!node.visible) continue;
+    const active = !dimOthers || highlight.has(node.id);
+    const color = clusterColor(node.cluster);
+    ctx.globalAlpha = active ? 1 : 0.16;
+
+    // A glow sized to the node, so a dense cluster still reads as points.
+    const glow = ctx.createRadialGradient(
+      node.sx,
+      node.sy,
+      0,
+      node.sx,
+      node.sy,
+      node.sr * 3.2,
+    );
+    glow.addColorStop(0, `${color}44`);
+    glow.addColorStop(1, "transparent");
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(node.sx, node.sy, node.sr * 3.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#0a0f18";
+    ctx.strokeStyle = color;
+    ctx.lineWidth = node.id === focused ? 2.5 : 1.4;
+    ctx.beginPath();
+    ctx.arc(node.sx, node.sy, Math.max(1.5, node.sr), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
   }
-  for (const node of neuralNodes) {
-    node.vx *= 0.88;
-    node.vy *= 0.88;
-    node.x += node.vx;
-    node.y += node.vy;
-    const margin = 0.04 + node.radius / Math.max(width, height);
-    node.x = Math.max(0.16 + margin, Math.min(0.84 - margin, node.x));
-    node.y = Math.max(0.16 + margin, Math.min(0.82 - margin, node.y));
+  ctx.globalAlpha = 1;
+
+  // Labels last, and only where they can be read. Without the budget a large
+  // archive turns the canvas into overlapping text.
+  const labelled = nodes
+    .filter((node) => node.visible && node.sr >= LABEL_MIN_RADIUS)
+    .filter((node) => !dimOthers || highlight.has(node.id))
+    .sort((left, right) => right.sr - left.sr)
+    .slice(0, LABEL_BUDGET);
+  ctx.font = '11px ui-monospace, "SFMono-Regular", monospace';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  for (const node of labelled) {
+    ctx.fillStyle = "rgba(232, 244, 255, 0.86)";
+    ctx.fillText(node.clusterLabel, node.sx, node.sy + node.sr + 5);
+  }
+
+  if (hovered && hovered.visible) {
+    ctx.strokeStyle = "#e8f4ff";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(hovered.sx, hovered.sy, hovered.sr + 4, 0, Math.PI * 2);
+    ctx.stroke();
   }
 }
 
-function neuralPoint(node: NeuralNode): { x: number; y: number } {
-  return { x: node.x * width, y: node.y * height };
+function frame() {
+  draw();
+  requestAnimationFrame(frame);
 }
 
 function renderLegend() {
   legend.innerHTML = "";
-  for (const cluster of neuralData.clusters) {
-    const chip = document.createElement("span");
+  const ordered = [...data.clusters].sort((a, b) => b.count - a.count);
+  for (const cluster of ordered) {
+    const chip = document.createElement("button");
+    chip.type = "button";
     chip.className = "legend-chip";
-    const dot = document.createElement("i");
-    dot.style.background = clusterColor(cluster.id);
-    chip.append(dot, `${cluster.label} · ${cluster.count}`);
+    const swatch = document.createElement("i");
+    swatch.style.background = clusterColor(cluster.id);
+    const text = document.createElement("span");
+    text.textContent = `${cluster.label} · ${cluster.count}`;
+    chip.append(swatch, text);
+    chip.addEventListener("click", () => focusCluster(cluster.id));
     legend.appendChild(chip);
   }
 }
 
-function drawGrid() {
-  ctx.strokeStyle = "rgba(60, 90, 120, 0.08)";
-  ctx.lineWidth = 1;
-  for (let x = 0; x < width; x += 48) {
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, height);
-    ctx.stroke();
+function focusCluster(clusterId: number) {
+  const members = nodes.filter((node) => node.cluster === clusterId);
+  if (!members.length) return;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const node of members) {
+    minX = Math.min(minX, node.wx);
+    maxX = Math.max(maxX, node.wx);
+    minY = Math.min(minY, node.wy);
+    maxY = Math.max(maxY, node.wy);
   }
-  for (let y = 0; y < height; y += 48) {
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(width, y);
-    ctx.stroke();
-  }
-}
-
-function draw() {
-  if (width === 0 || height === 0) resize();
-  stepNeural();
-  ctx.clearRect(0, 0, width, height);
-  drawGrid();
-  const activeHits = manualHits ?? hitSessions;
-  const active = activeHits.size > 0;
-  const pulse = 0.5 + Math.sin(performance.now() / 500) * 0.25;
-  const byId = new Map(neuralNodes.map((node) => [node.id, node]));
-  const activeClusters = new Set(
-    neuralData.nodes
-      .filter((session) => activeHits.has(session.id))
-      .map((session) => session.cluster),
+  const spanX = Math.max(80, maxX - minX);
+  const spanY = Math.max(80, maxY - minY);
+  const margin = 90;
+  scale = Math.max(
+    MIN_SCALE,
+    Math.min((width - margin * 2) / spanX, (height - margin * 2) / spanY, MAX_SCALE),
   );
-  const isNodeHit = (node: NeuralNode) =>
-    node.kind === "session"
-      ? activeHits.has(node.id)
-      : activeClusters.has(node.cluster);
-
-  for (const link of neuralLinks) {
-    const a = byId.get(link.source);
-    const b = byId.get(link.target);
-    if (!a || !b) continue;
-    const start = neuralPoint(a);
-    const end = neuralPoint(b);
-    const activeLink = isNodeHit(a) && isNodeHit(b);
-    const midX = (start.x + end.x) / 2;
-    const midY = (start.y + end.y) / 2;
-    const dx = end.x - start.x;
-    const dy = end.y - start.y;
-    const length = Math.hypot(dx, dy) || 1;
-    const bend = (link.kind === "member" ? 10 : 22) * (a.kind === "cluster" ? 1 : -1);
-    const controlX = midX + (-dy / length) * bend;
-    const controlY = midY + (dx / length) * bend;
-    ctx.globalAlpha = !active ? 0.7 : activeLink ? 1 : 0.22;
-    ctx.strokeStyle = activeLink
-      ? "rgba(127, 214, 168, 0.9)"
-      : "rgba(138, 184, 214, 0.58)";
-    ctx.lineWidth = activeLink ? 2.2 : 1.25;
-    ctx.beginPath();
-    ctx.moveTo(start.x, start.y);
-    ctx.quadraticCurveTo(controlX, controlY, end.x, end.y);
-    ctx.stroke();
-  }
-
-  for (const node of neuralNodes) {
-    const pos = neuralPoint(node);
-    const isHit = isNodeHit(node);
-    const color = isHit ? "#7fd6a8" : clusterColor(node.cluster);
-    const radius = node.radius;
-    if (isHit) {
-      ctx.beginPath();
-      ctx.arc(pos.x, pos.y, radius + 8 + pulse * 4, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(127, 214, 168, ${0.03 + pulse * 0.03})`;
-      ctx.fill();
-    }
-    ctx.globalAlpha = !active ? 0.9 : isHit ? 1 : 0.2;
-    ctx.beginPath();
-    ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
-    ctx.fillStyle = node.kind === "cluster" ? "rgba(8, 13, 22, 0.94)" : color;
-    ctx.strokeStyle = color;
-    ctx.lineWidth = node.kind === "cluster" ? 1.6 : 0;
-    ctx.shadowColor = isHit ? "rgba(127, 214, 168, 0.45)" : "transparent";
-    ctx.shadowBlur = isHit ? 12 : 0;
-    ctx.fill();
-    if (node.kind === "cluster") ctx.stroke();
-    ctx.shadowBlur = 0;
-    ctx.beginPath();
-    ctx.arc(pos.x, pos.y, Math.max(2, radius * 0.26), 0, Math.PI * 2);
-    ctx.fillStyle = node.kind === "cluster" ? color : "rgba(5, 7, 12, 0.7)";
-    ctx.fill();
-
-    if (hoveredNeural?.id === node.id) {
-      ctx.strokeStyle = "rgba(223, 247, 232, 0.9)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.arc(pos.x, pos.y, radius + 4, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-  }
-  ctx.globalAlpha = 1;
-  requestAnimationFrame(draw);
+  offsetX = width / 2 - ((minX + maxX) / 2) * scale;
+  offsetY = height / 2 - ((minY + maxY) / 2) * scale;
 }
 
-function nearestNeural(event: MouseEvent): NeuralNode | null {
-  const rect = canvas.getBoundingClientRect();
-  const x = event.clientX - rect.left;
-  const y = event.clientY - rect.top;
-  let best: NeuralNode | null = null;
+/** Nearest node under the cursor, so small nodes stay clickable. */
+function nodeAt(px: number, py: number): GraphNode | null {
+  let best: GraphNode | null = null;
   let bestDistance = Infinity;
-  for (const node of neuralNodes) {
-    const pos = neuralPoint(node);
-    const distance = Math.hypot(pos.x - x, pos.y - y);
-    if (distance < node.radius + 9 && distance < bestDistance) {
+  for (const node of nodes) {
+    if (!node.visible) continue;
+    const distance = Math.hypot(node.sx - px, node.sy - py);
+    // A 12px minimum target keeps a tiny node reachable on a trackpad.
+    if (distance <= Math.max(node.sr + 4, 12) && distance < bestDistance) {
       best = node;
       bestDistance = distance;
     }
@@ -366,164 +362,126 @@ function nearestNeural(event: MouseEvent): NeuralNode | null {
   return best;
 }
 
-canvas.addEventListener("mousemove", (event) => {
-  const node = nearestNeural(event);
-  hoveredNeural = node;
-  if (!node) {
-    tip.classList.remove("show");
-    return;
-  }
-  const rect = canvas.getBoundingClientRect();
+function showTip(node: GraphNode, x: number, y: number) {
   tip.innerHTML = "";
   const title = document.createElement("div");
   title.className = "neural-tip-title";
-  title.style.color = node.kind === "cluster" ? clusterColor(node.cluster) : "#7fd6a8";
-  title.textContent = `${node.label}${node.kind === "cluster" ? " · topic hub" : ""}`;
+  title.textContent = fmtDate(node.started_at);
   const meta = document.createElement("div");
   meta.className = "neural-tip-meta";
-  meta.textContent = `${node.segments} segments · ${node.clusterLabel}`;
-  const body = document.createElement("div");
-  body.className = "neural-tip-body";
-  body.textContent = node.summary || "No summary available.";
-  tip.append(title, meta, body);
-  tip.style.left = `${Math.min(event.clientX - rect.left + 16, width - 380)}px`;
-  tip.style.top = `${Math.min(event.clientY - rect.top + 16, height - 190)}px`;
+  const parts = [node.clusterLabel];
+  if (node.duration_s) parts.push(`${Math.round(node.duration_s)} s`);
+  parts.push(`${node.segments} keys`);
+  meta.textContent = parts.join(" · ");
+  tip.append(title, meta);
+  if (node.summary) {
+    const body = document.createElement("div");
+    body.className = "neural-tip-body";
+    body.textContent = node.summary;
+    tip.appendChild(body);
+  }
   tip.classList.add("show");
-});
+  // Keep the tip inside the canvas so it never clips at the right edge.
+  const rect = tip.getBoundingClientRect();
+  const left = Math.min(x + 16, width - rect.width - 12);
+  const top = Math.min(y + 16, height - rect.height - 12);
+  tip.style.left = `${Math.max(8, left)}px`;
+  tip.style.top = `${Math.max(8, top)}px`;
+}
 
-canvas.addEventListener("mouseleave", () => {
-  hoveredNeural = null;
+function hideTip() {
   tip.classList.remove("show");
-});
-
-function sameSet(left: Set<string> | null, right: Set<string>): boolean {
-  if (!left || left.size !== right.size) return false;
-  for (const value of left) if (!right.has(value)) return false;
-  return true;
 }
 
-function syncFocusUi() {
-  const active = manualHits !== null || hitSessions.size > 0;
-  clearFocus.classList.toggle("hidden", !active);
-  clearFocus.textContent = manualHits ? "× clear focus" : "× clear matches";
+function setFocus(id: string | null) {
+  focused = id;
+  clearFocus.classList.toggle("hidden", id === null);
 }
 
-function setManualHits(next: Set<string> | null) {
-  manualHits = next;
-  syncFocusUi();
-}
-
-/** Drops the query-match highlight and any manual node focus. */
-function clearHighlights() {
-  manualHits = null;
-  hitSessions = new Set();
-  syncFocusUi();
-}
-
-function toggleNodeFocus(node: NeuralNode) {
-  if (node.kind === "session") {
-    const next = new Set([node.id]);
-    setManualHits(sameSet(manualHits, next) ? null : next);
-    return;
-  }
-  const members = new Set(
-    neuralData.nodes
-      .filter((session) => session.cluster === node.cluster)
-      .map((session) => session.id),
-  );
-  setManualHits(sameSet(manualHits, members) ? null : members);
-}
-
-canvas.addEventListener("click", (event) => {
-  const node = nearestNeural(event);
-  if (!node) {
-    if (clickTimer) {
-      clearTimeout(clickTimer);
-      clickTimer = null;
-    }
-    clearHighlights();
-    return;
-  }
-  if (clickTimer) {
-    clearTimeout(clickTimer);
-    clickTimer = null;
-    return;
-  }
-  clickTimer = setTimeout(() => {
-    clickTimer = null;
-    toggleNodeFocus(node);
-  }, 180);
-});
-
-canvas.addEventListener("dblclick", (event) => {
-  if (clickTimer) {
-    clearTimeout(clickTimer);
-    clickTimer = null;
-  }
-  const node = nearestNeural(event);
-  if (node?.kind === "session") openConversation(node.id);
-});
-
-clearFocus.addEventListener("click", clearHighlights);
-
-function updateGraphCount() {
-  const range = activeRange.start
-    ? `${activeRange.start} → ${activeRange.end}`
-    : "all days";
-  graphCount.textContent = `${neuralData.nodes.length} neurons / ${neuralData.clusters.length} hubs · ${range}`;
-}
-
-async function loadData() {
+async function openConversation(sessionId: string) {
+  drawer.classList.add("open");
+  drawer.setAttribute("aria-hidden", "false");
+  drawerBody.innerHTML = "";
+  const loading = document.createElement("div");
+  loading.className = "drawer-loading";
+  loading.textContent = "loading…";
+  drawerBody.appendChild(loading);
   try {
-    const params = new URLSearchParams();
-    if (activeRange.start) params.set("start", activeRange.start);
-    if (activeRange.end) params.set("end", activeRange.end);
-    const suffix = params.toString() ? `?${params}` : "";
-    const response = await fetch(`/api/neural${suffix}`);
-    if (!response.ok) throw new Error(`neural ${response.status}`);
-    neuralData = await response.json();
-    const days: string[] = neuralData.days ?? [];
-    if (days.length) {
-      startDateInput.min = days[0];
-      startDateInput.max = days[days.length - 1];
-      endDateInput.min = days[0];
-      endDateInput.max = days[days.length - 1];
-    }
-    startDateInput.value = activeRange.start ?? "";
-    endDateInput.value = activeRange.end ?? "";
-    buildNeural();
-    resize();
-    renderLegend();
-    updateGraphCount();
-    draw();
+    const response = await fetch(`/api/conversation/${encodeURIComponent(sessionId)}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const row = (await response.json()) as Conversation;
+    renderConversation(row);
   } catch (error) {
-    graphCount.textContent = `neural view unavailable: ${String(error)}`;
+    drawerBody.innerHTML = "";
+    const failed = document.createElement("div");
+    failed.className = "drawer-error";
+    failed.textContent = `Could not load that conversation: ${String(error)}`;
+    drawerBody.appendChild(failed);
   }
 }
 
-function applyDateRange() {
-  let start = startDateInput.value || null;
-  let end = endDateInput.value || null;
-  if (start && !end) end = start;
-  if (end && !start) start = end;
-  if (start && end && start > end) [start, end] = [end, start];
-  activeRange = { start, end };
-  startDateInput.value = start ?? "";
-  endDateInput.value = end ?? "";
-  setManualHits(null);
-  void loadData();
+function renderConversation(row: Conversation) {
+  drawerBody.innerHTML = "";
+
+  const head = document.createElement("div");
+  head.className = "drawer-head";
+  const eyebrow = document.createElement("div");
+  eyebrow.className = "eyebrow";
+  eyebrow.textContent = fmtDate(row.started_at);
+  const title = document.createElement("h2");
+  title.textContent = row.id;
+  head.append(eyebrow, title);
+
+  const facts = document.createElement("dl");
+  facts.className = "drawer-facts";
+  const add = (label: string, value: string | null | undefined) => {
+    if (!value) return;
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = value;
+    facts.append(dt, dd);
+  };
+  add("duration", row.duration_s ? `${Math.round(row.duration_s)} s` : null);
+  add("device", row.device);
+  add("model", row.model);
+  add("language", row.language);
+  add("audio", row.audio);
+
+  drawerBody.append(head, facts);
+
+  if (row.keys?.length) {
+    const keys = document.createElement("div");
+    keys.className = "drawer-keys";
+    for (const key of row.keys) {
+      const chip = document.createElement("span");
+      chip.className = "key-chip";
+      chip.textContent = key;
+      keys.appendChild(chip);
+    }
+    drawerBody.appendChild(keys);
+  }
+
+  const section = (heading: string, body: string) => {
+    const wrap = document.createElement("section");
+    wrap.className = "drawer-section";
+    const h = document.createElement("h3");
+    h.textContent = heading;
+    const p = document.createElement("p");
+    p.textContent = body;
+    wrap.append(h, p);
+    return wrap;
+  };
+  if (row.summary) drawerBody.appendChild(section("Summary", row.summary));
+  if (row.transcript) {
+    drawerBody.appendChild(section("Transcript", row.transcript));
+  }
 }
 
-function clearDateRange() {
-  startDateInput.value = "";
-  endDateInput.value = "";
-  activeRange = { start: null, end: null };
-  setManualHits(null);
-  void loadData();
+function closeDrawer() {
+  drawer.classList.remove("open");
+  drawer.setAttribute("aria-hidden", "true");
 }
-
-applyRange.addEventListener("click", applyDateRange);
-clearRange.addEventListener("click", clearDateRange);
 
 async function checkHealth() {
   try {
@@ -532,282 +490,112 @@ async function checkHealth() {
     await response.json();
     status.classList.remove("bad");
     status.classList.add("ok");
-    statusText.textContent = "semantic + lexical online";
+    statusText.textContent = "online";
   } catch {
     status.classList.remove("ok");
     status.classList.add("bad");
-    statusText.textContent = "search API offline";
+    statusText.textContent = "offline";
   }
 }
 
-function addMessage(role: "user" | "assistant", text?: string): HTMLDivElement {
-  const wrapper = document.createElement("div");
-  wrapper.className = `message ${role}`;
-  if (text) {
-    const bubble = document.createElement("div");
-    bubble.className = "bubble";
-    bubble.textContent = text;
-    wrapper.appendChild(bubble);
-  }
-  messages.appendChild(wrapper);
-  messages.scrollTop = messages.scrollHeight;
-  return wrapper;
-}
-
-function renderSources(container: HTMLElement, results: Hit[]) {
-  const list = document.createElement("div");
-  list.className = "sources";
-  for (const [index, hit] of results.slice(0, 8).entries()) {
-    const source = document.createElement("button");
-    source.className = "source";
-    source.type = "button";
-    source.innerHTML = `
-      <div class="source-top">
-        <span>[${index + 1}] ${fmtDate(hit.started_at)} · ${hit.kind}</span>
-        <span>${hit.matched_by}</span>
-      </div>
-      <div class="source-text"></div>
-    `;
-    (source.querySelector(".source-text") as HTMLElement).textContent = hit.snippet;
-    source.addEventListener("click", () => openConversation(hit.id));
-    list.appendChild(source);
-  }
-  container.appendChild(list);
-}
-
-function renderAnswer(wrapper: HTMLDivElement, payload: AnswerPayload) {
-  const bubble = document.createElement("div");
-  bubble.className = "bubble";
-  bubble.textContent = payload.answer;
-  wrapper.appendChild(bubble);
-  if (!payload.sources.length) return;
-  const details = document.createElement("details");
-  details.className = "source-details";
-  const summary = document.createElement("summary");
-  const count = payload.sources.length;
-  summary.textContent = `${count} source${count === 1 ? "" : "s"}`;
-  details.appendChild(summary);
-  renderSources(details, payload.sources);
-  wrapper.appendChild(details);
-}
-
-function isTurn(value: unknown): value is Turn {
-  if (typeof value !== "object" || value === null) return false;
-  const turn = value as { role?: unknown; text?: unknown; payload?: unknown };
-  if (turn.role === "user") return typeof turn.text === "string";
-  if (turn.role === "assistant") {
-    const payload = turn.payload as AnswerPayload | undefined;
-    return (
-      typeof payload === "object" &&
-      payload !== null &&
-      typeof payload.answer === "string" &&
-      Array.isArray(payload.sources) &&
-      Array.isArray(payload.sessions)
-    );
-  }
-  return false;
-}
-
-function loadTurns(): Turn[] {
+async function load() {
   try {
-    const raw = localStorage.getItem(CHAT_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(isTurn).slice(-MAX_TURNS);
-  } catch {
-    return [];
-  }
-}
-
-/** Drops the fields the UI never reads, so 40 turns stay well inside storage. */
-function slimTurn(turn: Turn): Turn {
-  if (turn.role === "user") return turn;
-  return {
-    role: "assistant",
-    payload: {
-      ...turn.payload,
-      sources: turn.payload.sources.map(
-        ({ id, kind, snippet, started_at, matched_by }) => ({
-          id,
-          kind,
-          snippet,
-          started_at,
-          matched_by,
-        }),
-      ),
-    },
-  };
-}
-
-function saveTurns() {
-  try {
-    localStorage.setItem(
-      CHAT_STORAGE_KEY,
-      JSON.stringify(turns.slice(-MAX_TURNS).map(slimTurn)),
-    );
-  } catch {
-    // Storage blocked or full: the chat still works, it just will not survive a reload.
-  }
-}
-
-function appendTurn(turn: Turn) {
-  if (turn.role === "user") {
-    addMessage("user", turn.text);
+    const response = await fetch("/api/neural");
+    if (!response.ok) throw new Error(`neural ${response.status}`);
+    data = (await response.json()) as NeuralData;
+  } catch (error) {
+    graphCount.textContent = "graph unavailable";
+    status.classList.remove("ok");
+    status.classList.add("bad");
+    statusText.textContent = "offline";
+    console.error(error);
     return;
   }
-  renderAnswer(addMessage("assistant"), turn.payload);
+  build();
+  renderLegend();
+  fit();
+  graphCount.textContent = `${data.nodes.length} conversations · ${data.links.length} links · ${data.clusters.length} topics`;
 }
 
-function resetMessages() {
-  for (const node of [...messages.querySelectorAll(".message")]) node.remove();
-}
+canvas.addEventListener("mousedown", (event) => {
+  dragging = true;
+  dragMoved = false;
+  dragStartX = event.offsetX;
+  dragStartY = event.offsetY;
+  dragOriginX = offsetX;
+  dragOriginY = offsetY;
+});
 
-function syncChatChrome() {
-  messages.classList.toggle("has-turns", turns.length > 0);
-  clearChat.classList.toggle("hidden", turns.length === 0);
-}
-
-function syncChatUi() {
-  syncChatChrome();
-  let last: Extract<Turn, { role: "assistant" }> | undefined;
-  for (let i = turns.length - 1; i >= 0; i -= 1) {
-    const turn = turns[i]!;
-    if (turn.role === "assistant") {
-      last = turn;
-      break;
-    }
+window.addEventListener("mousemove", (event) => {
+  if (dragging) {
+    const dx = event.clientX - canvas.getBoundingClientRect().left - dragStartX;
+    const dy = event.clientY - canvas.getBoundingClientRect().top - dragStartY;
+    if (Math.hypot(dx, dy) > 4) dragMoved = true;
+    offsetX = dragOriginX + dx;
+    offsetY = dragOriginY + dy;
+    hideTip();
+    return;
   }
-  hitSessions = new Set(last?.payload.sessions ?? []);
-  manualHits = null;
-  syncFocusUi();
-}
-
-function clearChatHistory() {
-  turns = [];
-  saveTurns();
-  resetMessages();
-  syncChatUi();
-  queryInput.focus();
-}
-
-async function submitQuery(event: Event) {
-  event.preventDefault();
-  const query = queryInput.value.trim();
-  if (!query) return;
-  queryInput.value = "";
-  const userTurn: Turn = { role: "user", text: query };
-  turns.push(userTurn);
-  appendTurn(userTurn);
-  saveTurns();
-  syncChatChrome();
-  clearHighlights();
-  const responseBox = addMessage("assistant");
-  const bubble = document.createElement("div");
-  bubble.className = "bubble";
-  bubble.textContent = "searching…";
-  responseBox.appendChild(bubble);
-  try {
-    const response = await fetch("/api/ask", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        query,
-        limit: 8,
-        exact: exactToggle.checked,
-        start: activeRange.start,
-        end: activeRange.end,
-      }),
-    });
-    if (!response.ok) {
-      // A 503 means the model is down; saying so beats "ask 503".
-      const body = (await response.json().catch(() => null)) as
-        | { error?: string; detail?: string }
-        | null;
-      throw new Error(
-        response.status === 503
-          ? `model unavailable: ${body?.detail ?? "start the models with \`bun run dev\`"}`
-          : `ask ${response.status}`,
-      );
-    }
-    const payload: AnswerPayload = await response.json();
-    const assistantTurn: Turn = { role: "assistant", payload };
-    turns.push(assistantTurn);
-    saveTurns();
-    responseBox.innerHTML = "";
-    renderAnswer(responseBox, payload);
-    syncChatUi();
-    messages.scrollTop = messages.scrollHeight;
-  } catch (error) {
-    responseBox.innerHTML = "";
-    const failed = document.createElement("div");
-    failed.className = "bubble";
-    failed.textContent = `Search failed: ${error instanceof Error ? error.message : String(error)}`;
-    responseBox.appendChild(failed);
+  if (event.target !== canvas) return;
+  const node = nodeAt(event.offsetX, event.offsetY);
+  if (node !== hovered) {
+    hovered = node;
+    canvas.style.cursor = node ? "pointer" : "grab";
   }
-}
+  if (node) showTip(node, event.offsetX, event.offsetY);
+  else hideTip();
+});
 
-form.addEventListener("submit", submitQuery);
-clearChat.addEventListener("click", clearChatHistory);
+window.addEventListener("mouseup", (event) => {
+  if (!dragging) return;
+  dragging = false;
+  if (dragMoved || event.target !== canvas) return;
+  const node = nodeAt(event.offsetX, event.offsetY);
+  if (!node) {
+    setFocus(null);
+    return;
+  }
+  // A short delay separates a single click from a double click.
+  clearTimeout(clickTimer);
+  clickTimer = setTimeout(() => {
+    clickTimer = undefined;
+    setFocus(node.id);
+  }, 220);
+});
 
-function closeDrawer() {
-  drawer.classList.remove("open");
-  drawer.setAttribute("aria-hidden", "true");
-}
+canvas.addEventListener("dblclick", (event) => {
+  clearTimeout(clickTimer);
+  clickTimer = undefined;
+  const node = nodeAt(event.offsetX, event.offsetY);
+  if (node) openConversation(node.id);
+});
 
+canvas.addEventListener(
+  "wheel",
+  (event) => {
+    event.preventDefault();
+    zoomAt(event.offsetX, event.offsetY, event.deltaY < 0 ? 1.15 : 1 / 1.15);
+  },
+  { passive: false },
+);
+
+$("#zoom-in").addEventListener("click", () => zoomAt(width / 2, height / 2, 1.3));
+$("#zoom-out").addEventListener("click", () => zoomAt(width / 2, height / 2, 1 / 1.3));
+$("#zoom-reset").addEventListener("click", fit);
+clearFocus.addEventListener("click", () => setFocus(null));
 $("#drawer-close").addEventListener("click", closeDrawer);
+
 window.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
-  if (drawer.classList.contains("open")) {
-    closeDrawer();
-    return;
+  if (event.key === "Escape") {
+    if (drawer.classList.contains("open")) closeDrawer();
+    else setFocus(null);
   }
-  clearHighlights();
 });
 
-async function openConversation(sessionId: string) {
-  drawer.classList.add("open");
-  drawer.setAttribute("aria-hidden", "false");
-  drawerBody.innerHTML = `<p class="empty">loading conversation…</p>`;
-  try {
-    const response = await fetch(
-      `/api/conversation/${encodeURIComponent(sessionId)}`,
-    );
-    if (!response.ok) throw new Error(`conversation ${response.status}`);
-    const entry = await response.json();
-    drawerBody.innerHTML = `
-      <h2>${entry.started_at?.slice(0, 16).replace("T", " ") ?? entry.id}</h2>
-      <div class="drawer-meta">
-        ${entry.duration_s ? `${Math.round(entry.duration_s)}s` : ""}
-        · ${entry.device ?? ""}
-        · ${entry.id}
-      </div>
-      <div class="drawer-section">
-        <h3>SUMMARY</h3>
-        <p></p>
-      </div>
-      <div class="drawer-section">
-        <h3>TRANSCRIPT</h3>
-        <p></p>
-      </div>
-    `;
-    const paragraphs = drawerBody.querySelectorAll(".drawer-section p");
-    (paragraphs[0] as HTMLElement).textContent = entry.summary || "—";
-    (paragraphs[1] as HTMLElement).textContent = entry.transcript || "—";
-  } catch (error) {
-    drawerBody.innerHTML = `<p class="empty">Could not load conversation: ${String(error)}</p>`;
-  }
-}
+window.addEventListener("resize", resize);
 
-window.addEventListener("resize", () => {
-  resize();
-});
-
-turns = loadTurns();
-for (const turn of turns) appendTurn(turn);
-syncChatUi();
-messages.scrollTop = messages.scrollHeight;
-
+resize();
+load();
 checkHealth();
-loadData();
 setInterval(checkHealth, 15000);
+requestAnimationFrame(frame);

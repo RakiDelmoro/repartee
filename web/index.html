@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Repartee // Neural Memory</title>
+    <title>Repartee // Knowledge Graph</title>
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
@@ -12,72 +12,30 @@
         <div class="brand">
           <span class="brand-mark"></span>
           <span>REPARTEE</span>
-          <span class="brand-sub">NEURAL MEMORY</span>
+          <span class="brand-sub">KNOWLEDGE GRAPH</span>
         </div>
-        <div class="status" id="status">
-          <span class="dot"></span>
-          <span id="status-text">connecting…</span>
+        <div class="hud">
+          <span id="graph-count">loading…</span>
+          <span class="hud-sep"></span>
+          <button id="zoom-out" class="hud-btn" type="button" aria-label="Zoom out">−</button>
+          <button id="zoom-reset" class="hud-btn" type="button">fit</button>
+          <button id="zoom-in" class="hud-btn" type="button" aria-label="Zoom in">+</button>
+          <span class="hud-sep"></span>
+          <div class="status" id="status">
+            <span class="dot"></span>
+            <span id="status-text">connecting…</span>
+          </div>
         </div>
       </header>
 
-      <main class="workspace">
-        <section class="graph-panel">
-          <div class="graph-top">
-            <div class="date-filter">
-              <input id="start-date" type="date" aria-label="Start date" />
-              <span>→</span>
-              <input id="end-date" type="date" aria-label="End date" />
-              <button id="apply-range" type="button">Apply</button>
-              <button id="clear-range" type="button">All</button>
-            </div>
-            <span id="graph-count">loading neurons…</span>
-            <button id="clear-focus" class="clear-focus hidden" type="button">× clear focus</button>
-          </div>
-          <canvas id="neural" aria-label="Neural map of conversations"></canvas>
-          <div id="neural-legend" class="neural-legend"></div>
-          <div id="neural-tip" class="neural-tip"></div>
-          <div class="graph-hud">
-            <span id="graph-hint">click node to focus · click empty space or Esc to clear · double-click to open</span>
-            <span class="hint">soft green = query match</span>
-          </div>
-        </section>
-
-        <section class="chat-panel">
-          <div class="chat-head">
-            <div>
-              <div class="eyebrow">ASK YOUR ARCHIVE</div>
-              <h1>What did we decide?</h1>
-            </div>
-            <div class="chat-tools">
-              <label class="toggle">
-                <input id="exact" type="checkbox" />
-                <span>exact words</span>
-              </label>
-              <button id="clear-chat" class="clear-chat hidden" type="button">
-                clear chat
-              </button>
-            </div>
-          </div>
-
-          <div id="messages" class="messages">
-            <div class="intro">
-              <p>Search across every conversation.</p>
-              <p class="muted">
-                Try “where did we discuss anchoring?” or “PHP 6,000”.
-              </p>
-            </div>
-          </div>
-
-          <form id="query-form" class="composer">
-            <input
-              id="query"
-              type="text"
-              autocomplete="off"
-              placeholder="Ask about your conversations…"
-            />
-            <button type="submit">↵</button>
-          </form>
-        </section>
+      <main class="stage">
+        <canvas id="neural" aria-label="Knowledge graph of every conversation"></canvas>
+        <div id="neural-legend" class="neural-legend"></div>
+        <div id="neural-tip" class="neural-tip"></div>
+        <div class="graph-hud">
+          <span id="graph-hint">drag to pan · scroll to zoom · click a node to read it</span>
+          <button id="clear-focus" class="clear-focus hidden" type="button">× clear focus</button>
+        </div>
       </main>
     </div>
 
