@@ -29,14 +29,9 @@ fetch() {
 }
 
 fetch \
-  "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf" \
-  "$ROOT/models/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf" \
-  1099627808
-
-fetch \
-  "https://huggingface.co/mrutkows/granite-embedding-english-r2-GGUF/resolve/main/granite-embedding-english-r2-Q8_0.gguf" \
-  "$ROOT/models/granite-embedding-english-r2-GGUF/granite-embedding-english-r2-Q8_0.gguf" \
-  160208224
+  "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf" \
+  "$ROOT/models/Qwen3-4B-Instruct-2507-GGUF/Qwen3-4B-Instruct-2507-Q4_K_M.gguf" \
+  2497281120
 
 # Cohere Transcribe 2 Q8_0. The upstream CohereLabs repo is gated; this
 # handy-computer conversion is Apache-2.0 and ungated.

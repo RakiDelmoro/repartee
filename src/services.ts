@@ -39,84 +39,43 @@ export function inferenceServices(): ServiceSpec[] {
     );
   }
 
-  const omni = firstExisting([
-    env("REPARTEE_OMNI_GGUF", ""),
-    join(config.home, "models", "LFM3-1.7B-GGUF", "LFM3-1.7B-Q4_K_M.gguf"),
-  ]);
-  const granite = firstExisting([
-    env("REPARTEE_EMBEDDING_GGUF", ""),
+  const llm = firstExisting([
+    env("REPARTEE_LLM_GGUF", ""),
     join(
       config.home,
       "models",
-      "granite-embedding-english-r2-GGUF",
-      "granite-embedding-english-r2-Q8_0.gguf",
+      "Qwen3-4B-Instruct-2507-GGUF",
+      "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
     ),
   ]);
 
   const specs: ServiceSpec[] = [];
   const ngl = env("REPARTEE_NGL", "99");
-  // Granite used to run with llama.cpp's default (-ngl 0, all layers on CPU).
-  // On the GPU it embeds ~30x faster and coexists with Omni on one 8 GB card:
-  // both resident measured 5784 MiB with 2330 MiB free, and a 64-chunk batch
-  // slowed a concurrent Omni completion by 8%.
-  const graniteNgl = env("REPARTEE_GRANITE_NGL", "99");
-  if (omni) {
+  if (llm) {
     specs.push({
-      name: "omni",
+      name: "llm",
       kind: "inference",
       cmd: [
         llama,
         "-m",
-        omni,
+        llm,
         "-c",
         "8192",
         "--host",
         "127.0.0.1",
         "--port",
         "8080",
-        "--reasoning",
-        "off",
         "-ngl",
         ngl,
       ],
       health: "http://127.0.0.1:8080/health",
     });
   } else {
-    // Summaries and /api/ask both require the model; there is no answer path
-    // without it.
+    // Summaries, key extraction and answers all require the model; there is no
+    // path that works without it.
     throw new Error(
-      "LFM3-1.7B GGUF not found; summaries and answers cannot run. " +
-        "Set REPARTEE_OMNI_GGUF.",
-    );
-  }
-
-  if (granite) {
-    specs.push({
-      name: "granite",
-      kind: "inference",
-      cmd: [
-        llama,
-        "-m",
-        granite,
-        "--embeddings",
-        "--pooling",
-        "cls",
-        "-c",
-        "8192",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "8081",
-        "-ngl",
-        graniteNgl,
-      ],
-      health: "http://127.0.0.1:8081/health",
-    });
-  } else {
-    // Search embeds every query, so an index without vectors is unusable.
-    throw new Error(
-      "Granite GGUF not found; search cannot run without embeddings. " +
-        "Set REPARTEE_EMBEDDING_GGUF.",
+      "Qwen3-4B-Instruct-2507 GGUF not found; summaries and answers cannot run. " +
+        "Set REPARTEE_LLM_GGUF.",
     );
   }
   return specs;

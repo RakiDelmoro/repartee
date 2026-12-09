@@ -29,12 +29,11 @@ export const config = {
   knowledgeBaseDir: resolve(
     env("REPARTEE_KNOWLEDGE_BASE", join(HOME, "knowledge-base")),
   ),
-  indexPath: resolve(env("REPARTEE_INDEX", join(DATA_DIR, "kb.sqlite"))),
   serialDevice: env("REPARTEE_SERIAL", "/dev/ttyACM0"),
 
-  /** OpenAI-compatible llama-server for the LFM3 text model. */
+  /** OpenAI-compatible llama-server for the language model. */
   inferenceUrl: env("REPARTEE_INFERENCE_URL", "http://127.0.0.1:8080/v1"),
-  inferenceModel: env("REPARTEE_INFERENCE_MODEL", "LFM3-1.7B"),
+  inferenceModel: env("REPARTEE_INFERENCE_MODEL", "Qwen3-4B-Instruct-2507"),
   language: env("REPARTEE_STT_LANGUAGE", "English"),
   /** transcribe.cpp build tree; the resident host binary is built from it. */
   asrBinary: env("REPARTEE_ASR_BINARY", "/opt/asr-host/repartee-asr-host"),
@@ -68,13 +67,6 @@ export const config = {
   answerContextChars: numberEnv("REPARTEE_ANSWER_CONTEXT_CHARS", 6_000),
   answerTimeoutMs: numberEnv("REPARTEE_ANSWER_TIMEOUT_MS", 60_000),
 
-  /** OpenAI-compatible embeddings server (Granite ModernBERT). */
-  embeddingsUrl: env("REPARTEE_EMBEDDINGS_URL", "http://127.0.0.1:8081/v1"),
-  embeddingsModel: env(
-    "REPARTEE_EMBEDDINGS_MODEL",
-    "granite-embedding-english-r2",
-  ),
-  embeddingsTimeoutMs: numberEnv("REPARTEE_EMBEDDINGS_TIMEOUT_MS", 60_000),
 
   workerPollSeconds: numberEnv("REPARTEE_WORKER_POLL", 2),
 
