@@ -8,17 +8,21 @@ flowchart LR
   W -->|"WAV + .done"| Q["data/recordings/YYYY-MM-DD/"]
   Q --> K["worker"]
   K --> T["asr-host<br/>Cohere Transcribe (CPU)"]
-  K --> L["llama-server<br/>LFM3-1.7B"]
+  K --> L["llama-server<br/>Qwen3-4B"]
   K --> M["knowledge-base/YYYY-MM-DD/"]
-  M --> I["SQLite FTS5 + Granite"]
-  I --> U["web UI"]
+  M --> U["web UI<br/>tree walk"]
 ```
 
-All application code is Bun + TypeScript. Three local models do the work:
-**Cohere Transcribe 2** for speech-to-text (a resident CPU process),
-**LFM3-1.7B** for summaries and answers, and **Granite Embedding English R2**
-for search (both `llama-server` processes on the GPU). Both GPU models fit on
-one 8 GB card: resident together they measured 5784 MiB with 2330 MiB free.
+All application code is Bun + TypeScript. Two local models do the work:
+**Cohere Transcribe 2** for speech-to-text (a resident CPU process) and
+**Qwen3-4B-Instruct-2507** for summaries, search keys, and answers (one
+`llama-server` on the GPU).
+
+There is no embedding model, no vector index and no database. The archive
+itself is the index: retrieval walks
+`knowledge-base/<month>/<day>/<id>.md`, reading each node's keys and summary
+and choosing which children to open, then reads the real transcript before
+answering.
 
 The recorder firmware is
 [`RakiDelmoro/conversation-recorder`](https://github.com/RakiDelmoro/conversation-recorder).
@@ -107,15 +111,14 @@ compose` is not used.
    bun run dev
    ```
 
-   `dev.ts` starts, in order: `omni` (`llama-server`, LFM3-1.7B on
-   `127.0.0.1:8080`) and `granite` (embeddings on `127.0.0.1:8081`), waits for
-   their `/health`, then `receiver`, `worker`, and `web`. It prefixes every
+   `dev.ts` starts, in order: `llm` (`llama-server`, Qwen3-4B on
+   `127.0.0.1:8080`), waits for its `/health`, then `receiver`, `worker`, and
+   `web`. It prefixes every
    line with the service name, restarts a crashed service after 2 s, and
    `Ctrl-C` stops everything. A normal start looks like:
 
    ```text
-   [omni] ... listening on 127.0.0.1:8080
-   [granite] ... listening on 127.0.0.1:8081
+   [llm] ... listening on 127.0.0.1:8080
    [receiver] serial: reading /dev/ttyACM0, writing to /workspaces/repartee/data/recordings
    [receiver] serial: /dev/ttyACM0 open
    [worker] watching /workspaces/repartee/data/recordings, writing /workspaces/repartee/knowledge-base
@@ -185,8 +188,8 @@ it.
 
 | Command | Starts |
 |---|---|
-| `bun run dev` | omni, granite, receiver, worker, web |
-| `bun run dev:web` | omni, granite, worker, web — no receiver |
+| `bun run dev` | llm, receiver, worker, web |
+| `bun run dev:web` | llm, worker, web — no receiver |
 | `bun run receiver` | receiver only (foreground; `Ctrl-C` finalizes) |
 | `bun run worker` | worker only |
 | `bun run web` | API + UI only |
@@ -202,7 +205,7 @@ prefix — its output arrives as `worker: host: …`.
 `bun run receiver` alone is enough for capture: it writes WAV files and `.done`
 markers, and needs neither GPU nor models. `bun run dev:web` plus a separate
 `bun run receiver` is the same split in two terminals. `bun run worker` alone
-idles until ASR, omni, and granite are all reachable.
+idles until ASR and the language model are both reachable.
 
 ### Device access in the devcontainer
 
@@ -253,20 +256,12 @@ native Linux (no WSL), add the user to `dialout` if permission is denied.
 
 ## Models
 
-Three models, all local, all downloaded into the workspace `models/` folder:
+Two models, both local, both downloaded into the workspace `models/` folder:
 
 | Role | Model | File | Size | Runs on |
 |---|---|---|---|---|
 | Speech-to-text (ASR) | [Cohere Transcribe 2](https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf), Q8_0 GGUF | `models/cohere-transcribe-2.0/…` | 2.35 GB | CPU, worker child |
-| Summaries and `/api/ask` | [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF), Q4_K_M | `models/LFM3-1.7B-GGUF/…` | 1.02 GB | GPU, `:8080` |
-| Search embeddings | [Granite Embedding English R2](https://huggingface.co/mrutkows/granite-embedding-english-r2-GGUF), Q8_0 | `models/granite-embedding-english-r2-GGUF/…` | 0.16 GB | GPU, `:8081` |
-
-Both GPU models run on one 8 GB card. Measured on a Quadro RTX 4000 with both
-resident (`-ngl 99` each): 5784 MiB used, 2330 MiB free, and a 64-chunk embed
-batch slowed a concurrent Omni completion by 8%. Granite on the GPU embeds ~30×
-faster than on CPU — 298 ms versus 19,266 ms for 64 chunks — with bit-identical
-vectors, so switching placement does not invalidate an existing index. Set
-`REPARTEE_GRANITE_NGL=0` to put it back on the CPU.
+| Summaries, search keys, answers | [Qwen3-4B-Instruct-2507](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF), Q4_K_M | `models/Qwen3-4B-Instruct-2507-GGUF/…` | 2.33 GB | GPU, `:8080` |
 
 The devcontainer image contains the runtimes — the pinned CUDA 12.8
 `llama-server` and the ASR host binary built from transcribe.cpp. Model weights
@@ -277,12 +272,11 @@ are data: they are not baked into the image.
 missing into:
 
 ```text
-models/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf
-models/granite-embedding-english-r2-GGUF/granite-embedding-english-r2-Q8_0.gguf
+models/Qwen3-4B-Instruct-2507-GGUF/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
 models/cohere-transcribe-2.0/cohere-transcribe-2.0-Q8_0.gguf
 ```
 
-The first run downloads roughly 4.1 GB. Later starts skip existing files. Model
+The first run downloads roughly 4.7 GB. Later starts skip existing files. Model
 updates are file replacements; they do not rebuild the image.
 
 ### Speech-to-text: Cohere Transcribe 2
@@ -305,9 +299,10 @@ turned near-silent recordings into repeated hallucinated phrases.
   does summaries and `/api/ask`. Nothing else in the pipeline touches audio.
 - **It runs on the CPU, resident.** `native/asr-host` is a small C program that
   loads the model once and serves jobs from the worker over stdin. The GPU
-  belongs to the LLM and Granite, so transcribing a recording never competes with
+  belongs to the language model, so transcribing a recording never competes with
   an in-flight query. Measured: ~10 s model load once per process, then ~2×
-  realtime per recording.
+  realtime per recording. Set `REPARTEE_ASR_BACKEND=cuda` to run it on the GPU
+  instead, which measured 9.9x faster on encode+decode.
 - **It is a child of the worker, not a `dev.ts` service.** `AsrHost.ensureStarted()`
   in `src/asr.ts` spawns it lazily on the **first** `transcribe()` call, so it
   does not appear in `dev`'s startup list and has no `/health` endpoint. Host
@@ -318,8 +313,7 @@ turned near-silent recordings into repeated hallucinated phrases.
 - **Word timestamps are real.** The host asks for `TRANSCRIBE_TIMESTAMPS_WORD`
   and `src/asr.ts` offsets each word by its chunk's `startS`, so
   `Transcript.words` carries absolute times. Chunk `start_s`/`end_s` are still
-  interpolated from character offsets in `src/search.ts`; wiring them to word
-  timings is the next step.
+  measured by the model.
 - **Language and style are configurable.** `REPARTEE_ASR_LANGUAGE` takes an ISO
   code or `auto` for detection; `REPARTEE_ASR_STYLE` takes `verbatim` (default,
   keeps fillers and repetitions) or `clean`.
@@ -364,15 +358,15 @@ for the step-by-step flow. On native Linux the same single command applies:
 bun run dev
 ```
 
-It starts llama-server (LFM3 + Granite), receiver, worker, and UI, and needs
+It starts llama-server (Qwen3), receiver, worker, and UI, and needs
 `/dev/ttyACM0` present.
 
 The worker never loads an LLM; it calls llama-server over HTTP for summaries and
-feeds recordings to the resident ASR host. If either is unavailable, `.done`
-files stay queued. If the worker dies, the models stay warm. The receiver is
-independent of both.
+search keys, and feeds recordings to the resident ASR host. If either is
+unavailable, `.done` files stay queued. If the worker dies, the models stay
+warm. The receiver is independent of both.
 
-### All three models are required
+### Both models are required
 
 There is no degraded mode. Every service refuses to start or fails the request
 rather than answering without a model:
@@ -380,12 +374,28 @@ rather than answering without a model:
 | Model | Required by | Without it |
 |---|---|---|
 | Cohere Transcribe 2 | worker | recording stays queued |
-| LFM3-1.7B | worker, `serve` | no summary → `.error`; `serve` refuses to start |
-| Granite | `index`, `serve`, worker | `index` and `serve` refuse; worker leaves recordings queued |
+| Qwen3-4B-Instruct-2507 | worker, `serve` | no summary or keys → `.error`; `serve` refuses to start |
 
-`/api/ask` answers with the model or returns `503 model unavailable`. Search
-runs the lexical and semantic arms on every query and throws if the index has
-chunks but no vectors — a half-index is a failure, not a mode.
+`/api/ask` answers with the model or returns `503 model unavailable`.
+
+### Retrieval is a tree walk
+
+There is no index to build, query or repair. `src/tree.ts` reads
+`knowledge-base/<month>/<day>/<id>.md`, and `src/tree-llm.ts` has the model
+choose which children to open at each level:
+
+1. Keys are extracted from each transcript when it is stored and union-merged
+   upward, so a term can be lost once at extraction rather than once per
+   summary level. Frequency pruning keeps the root small as the archive grows.
+2. Navigation keeps a beam of candidates per level, so a wrong pick high up is
+   still recoverable below.
+3. Every leaf is verified against the question before it is believed, and a
+   rejection backs navigation up a level.
+4. The transcript is ground truth. Summaries and keys are signposts only.
+
+The cost is LLM calls: three to five per query instead of one, a few seconds
+instead of milliseconds. On the current archive, retrieval reads 58 tokens at
+the root level and 394 at the day level.
 
 ## Commands
 
@@ -396,15 +406,14 @@ chunks but no vectors — a half-index is a failure, not a mode.
 | `bun run receiver` | read CREC records |
 | `bun run worker` | watch `.done` files |
 | `bun run web` | API + UI |
-| `bun run index` | rebuild/update the hybrid index |
-| `bun run search "..."` | query the index; `--exact` |
+| `bun run tree "..."` | query by walking the knowledge-base tree |
+| `bun run keys` | extract search keys into conversation frontmatter |
 | `bun run conversations` | recent conversations |
 | `bun run show <id>` | one conversation with transcript |
 | `bun run process <wav>` | process one file; `--force` replaces |
 | `bun run transcribe <wav>` | transcript only; `--json`, `--language` |
 
-`index` and `serve` need the embeddings server running; `search` needs a built
-index with vectors.
+`serve` and `tree` need the language model running.
 
 ## Paths
 
@@ -413,11 +422,22 @@ index with vectors.
 | `data/recordings/YYYY-MM-DD/<id>.wav` | finished utterance |
 | `data/recordings/YYYY-MM-DD/<id>.wav.done` | complete; worker claims these |
 | `data/recordings/YYYY-MM-DD/<id>.wav.error` | failed job; retry with `process --force` |
-| `knowledge-base/YYYY-MM-DD/<id>.md` | source of truth: summary + transcript |
-| `data/kb.sqlite` | disposable hybrid index |
+| `knowledge-base/YYYY-MM-DD/<id>.md` | source of truth: summary + keys + transcript |
 
 The worker also reads legacy flat `data/recordings/*.wav` files. Audio stays in
 `data/recordings`; Markdown entries reference it.
+
+## Web UI
+
+`bun run web` serves a knowledge graph of every conversation on
+<http://127.0.0.1:3000>. Nodes are coloured by topic cluster, which is derived
+from shared search keys rather than vectors, and lines join conversations that
+mention enough of the same terms. Click a node to focus its neighbours,
+double-click to read the conversation, drag to pan, scroll to zoom.
+
+Layout is computed once on the server (`src/neural.ts`), not simulated per
+frame, and the canvas draws only what is inside the viewport, so frame cost
+tracks what is visible rather than how large the archive is.
 
 ## Settings
 
@@ -427,11 +447,8 @@ The worker also reads legacy flat `data/recordings/*.wav` files. Audio stays in
 | `REPARTEE_DATA` | `<cwd>/data` | data parent |
 | `REPARTEE_RECORDINGS` | `<data>/recordings` | recordings folder |
 | `REPARTEE_KNOWLEDGE_BASE` | `<cwd>/knowledge-base` | Markdown folder |
-| `REPARTEE_INDEX` | `<data>/kb.sqlite` | hybrid index |
 | `REPARTEE_INFERENCE_URL` | `http://127.0.0.1:8080/v1` | LLM server |
-| `REPARTEE_INFERENCE_MODEL` | `LFM3-1.7B` | request model label |
-| `REPARTEE_EMBEDDINGS_URL` | `http://127.0.0.1:8081/v1` | embeddings server |
-| `REPARTEE_EMBEDDINGS_MODEL` | `granite-embedding-english-r2` | request model label |
+| `REPARTEE_INFERENCE_MODEL` | `Qwen3-4B-Instruct-2507` | request model label |
 | `REPARTEE_STT_LANGUAGE` | `English` | transcript language label |
 | `REPARTEE_ASR_BINARY` | `/opt/asr-host/repartee-asr-host` | ASR host binary; the devcontainer image builds it from `native/asr-host` |
 | `REPARTEE_ASR_GGUF` | `<home>/models/cohere-transcribe-2.0/cohere-transcribe-2.0-Q8_0.gguf` | ASR GGUF path |
@@ -445,9 +462,8 @@ The worker also reads legacy flat `data/recordings/*.wav` files. Audio stays in
 | `REPARTEE_WEB_PORT` | `3000` | web port |
 | `REPARTEE_LLAMA_SERVER` | `llama-server` | dev binary path |
 | `REPARTEE_NGL` | `99` | dev LLM GPU layers; `0` for CPU |
-| `REPARTEE_GRANITE_NGL` | `99` | dev Granite GPU layers; `0` for CPU |
-| `REPARTEE_OMNI_GGUF` | — | LLM GGUF path |
-| `REPARTEE_EMBEDDING_GGUF` | — | Granite GGUF path |
+| `REPARTEE_LLM_GGUF` | — | LLM GGUF path |
+| `REPARTEE_ASR_BACKEND` | `cpu` | `cuda` or `auto`; CUDA needs the GPU-built host |
 
 ## Protocol
 
@@ -472,7 +488,7 @@ bun run typecheck
 ```
 
 Tests cover the framer, WAV writer, receiver ingest/resume, knowledge base,
-hybrid search, neural clustering, ASR batch contract, and worker pipeline. They
+ASR batch contract, and worker pipeline. They
 need no model or serial device. A hardware test is still required for the board
 and XVF3800 I2S firmware.
 
@@ -486,8 +502,7 @@ and XVF3800 I2S firmware.
 | `.error` mentions repetition guard | chunk looped; retry, or lower `REPARTEE_ASR_CHUNK_SECONDS` |
 | `.error` after a summary failure | the LLM was down; restart it and run `bun run process <wav> --force` |
 | `serve` refuses to start | a model is missing or down; `bun run dev:web` starts both |
-| `503 model unavailable` | LLM or embeddings server died mid-run; check the `[omni]` / `[granite]` log lines |
-| `has no embeddings; run bun run index` | the index has chunks but no vectors; rebuild with granite up |
+| `503 model unavailable` | the language model died mid-run; check the `[llm]` log lines |
 | `ASR host not found at …` | rebuild the image, or `bash native/asr-host/build.sh /opt/transcribe.cpp/build-cpu` |
 | `ASR host exited (1)` on start | the GGUF path is wrong or unreadable; check `REPARTEE_ASR_GGUF` |
 | short or missing transcript | chunk too long; keep `REPARTEE_ASR_CHUNK_SECONDS` at 35 |
