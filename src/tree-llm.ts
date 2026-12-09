@@ -174,6 +174,9 @@ export class LlmNavigator implements Navigator {
     limit: number,
   ): Promise<{ id: string; reason: string }[]> {
     if (!nodes.length || limit <= 0) return [];
+    // 256 truncated a verbose model mid-JSON, and truncated JSON cannot be
+    // parsed. The schema's maxLength is advisory — llama.cpp does not enforce
+    // it — so the token budget is the only real bound on the reply length.
     const reply = await this.client.askJson<ChoiceReply>(
       [
         { role: "system", content: CHOOSE_PROMPT },
@@ -184,7 +187,7 @@ export class LlmNavigator implements Navigator {
             `Pick up to ${limit} items.`,
         },
       ],
-      256,
+      512,
       CHOICE_SCHEMA,
     );
     const out: { id: string; reason: string }[] = [];

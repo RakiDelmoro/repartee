@@ -1,13 +1,12 @@
 import { parseArgs } from "node:util";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 
 import { config, ensureDirs } from "./config.ts";
 import { CohereTranscriber } from "./asr.ts";
-import { EmbeddingClient, InferenceClient } from "./inference.ts";
+import { InferenceClient } from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
 import { runSerial } from "./receiver.ts";
-import { Index } from "./search.ts";
 import { askTree } from "./tree.ts";
 import { LlmNavigator } from "./tree-llm.ts";
 import { extractKeys } from "./keys.ts";
@@ -202,10 +201,9 @@ async function main(): Promise<void> {
         "  receiver       read CREC records from the USB CDC device",
         "  worker         transcribe and summarize finished recordings",
         "  serve          serve the API and web UI",
-        "  index          build or update the hybrid search index",
-        "  search <q>     query the index",
         "  keys           extract search keys into conversation frontmatter",
         "  tree <q>       query by walking the knowledge-base tree",
+        "  to-knowledge-base <wav>  turn one recording into an entry; skips if stored",
         "  conversations  list recent conversations",
         "  show <id>      print one conversation",
         "  process <wav>  alias for to-knowledge-base",
@@ -221,12 +219,8 @@ async function main(): Promise<void> {
   if (command === "receiver") return receiver(rest);
   if (command === "worker") return worker(rest);
   if (command === "serve") return serve(rest);
-  if (command === "index") return indexCommand(rest);
   if (command === "keys") return keysCommand(rest);
   if (command === "tree") return treeCommand(rest);
-  if (command === "search") {
-    return searchCommand(rest);
-  }
   if (command === "conversations") {
     const parsed = valuesOf(rest, {
       limit: { type: "string" },
