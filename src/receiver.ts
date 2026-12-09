@@ -24,6 +24,14 @@ export const ACK_SIZE = 8;
 export const TYPE_START = 1;
 export const TYPE_AUDIO = 2;
 export const TYPE_END = 3;
+/**
+ * Host-to-device readiness beacon. The firmware only opens a session while one
+ * of these arrived within HOST_READY_TIMEOUT_MS (2 s), so a receiver that never
+ * sends PING records nothing at all. That is deliberate: it keeps audio from
+ * piling up in the device's 4 MB PSRAM queue with nowhere to go.
+ */
+export const TYPE_PING = 0x80;
+export const PING_SIZE = 8;
 export const TYPE_ACK = 0x81;
 export const FINAL_ACK_FLAG = 0x0001;
 export const MAX_AUDIO_BYTES = 6400;
@@ -31,6 +39,12 @@ export const MAX_AUDIO_BYTES = 6400;
 const RETRY_OPEN_SECONDS = 1;
 const FINALIZE_IDLE_SECONDS = 300;
 const CLEANUP_INTERVAL_SECONDS = 60;
+/**
+ * How often to announce readiness. The firmware's window is 2 s, so 500 ms
+ * leaves room for a missed write without spamming the device's 512-byte RX
+ * buffer.
+ */
+const PING_INTERVAL_MS = 500;
 const DEVICE_RE = /[^A-Za-z0-9]/g;
 
 export interface RecordHeader {
@@ -105,6 +119,13 @@ export function encodeAck(
   const view = new DataView(out.buffer);
   view.setUint32(HDR_SIZE, sessionId, true);
   view.setUint32(HDR_SIZE + 4, ackedSamples, true);
+  return out;
+}
+
+export function encodePing(): Uint8Array {
+  const out = new Uint8Array(HDR_SIZE + PING_SIZE);
+  out.set(header(TYPE_PING, 0, PING_SIZE));
+  // The firmware ignores the payload; it only needs the record to arrive.
   return out;
 }
 
@@ -661,7 +682,16 @@ export async function runSerial(
         continue;
       }
 
+      // Announce readiness for as long as this link is up. Without it the
+      // firmware's gate never opens and no session is ever recorded.
+      const beacon = setInterval(() => {
+        void link.write(encodePing()).catch((error) => {
+          log.debug(`serial: ping failed: ${String(error)}`);
+        });
+      }, PING_INTERVAL_MS);
+
       await closed;
+      clearInterval(beacon);
       server.onLinkClose();
       await port.close().catch(() => {});
       activePort = null;
