@@ -12,8 +12,10 @@ import { LlmNavigator } from "./tree-llm.ts";
 import { extractKeys } from "./keys.ts";
 import { startServer, SearchService } from "./api.ts";
 import {
-  processRecording,
+  buildEntry,
   runWorker,
+  transcribeRecording,
+  type Summarizer,
   type Transcriber,
 } from "./worker.ts";
 import type { EntryRow } from "./types.ts";
@@ -64,7 +66,7 @@ async function worker(args: string[]): Promise<void> {
   const recordings = resolve(text(parsed.values.recordings, config.recordingsDir));
   const inference = new InferenceClient();
   const asr = new CohereTranscriber();
-  const transcriber: Transcriber = {
+  const transcriber: Transcriber & Summarizer = {
     transcribe: (path) => asr.transcribe(path),
     summarize: (text) => inference.summarize(text),
   };
@@ -251,6 +253,7 @@ async function main(): Promise<void> {
     const parsed = valuesOf(rest, {
       "knowledge-base": { type: "string" },
       force: { type: "boolean" },
+      "retranscribe": { type: "boolean" },
     });
     const audio = parsed.positionals[0];
     if (!audio) throw new Error(`${command} needs a WAV path`);
@@ -271,24 +274,27 @@ async function main(): Promise<void> {
       return;
     }
 
+    // --force redoes this stage only; --retranscribe also redoes speech-to-text.
+    // Without the distinction, changing a summary prompt would cost a full
+    // transcription.
     const asr = new CohereTranscriber();
     const inference = new InferenceClient();
     try {
-      const row = await processRecording(
-        resolve(audio),
-        {
-          transcribe: (path) => asr.transcribe(path),
-          summarize: (text) => inference.summarize(text),
-        },
+      const stored = await transcribeRecording(resolve(audio), asr, {
+        force: force && flag(parsed.values.retranscribe),
+      });
+      const row = await buildEntry(
+        stored,
+        { summarize: (text) => inference.summarize(text) },
         root,
         { force },
       );
       // Keys are what the tree navigates by, so a conversation without them is
       // unreachable; treat a failure here as a failed job, not a stored entry.
-      const stored = knowledgeBase.read(row.path);
-      const keys = await extractKeys(stored.transcript, inference);
+      const entry = knowledgeBase.read(row.path);
+      const keys = await extractKeys(entry.transcript, inference);
       if (!keys.length) throw new Error(`${row.id}: no search keys extracted`);
-      knowledgeBase.write(root, { ...stored, keys }, true);
+      knowledgeBase.write(root, { ...entry, keys }, true);
       print({ ...row, keys });
     } finally {
       await asr.close();
@@ -298,7 +304,7 @@ async function main(): Promise<void> {
   if (command === "transcribe") {
     const parsed = valuesOf(rest, {
       json: { type: "boolean" },
-      out: { type: "string" },
+      force: { type: "boolean" },
       language: { type: "string" },
     });
     const audio = parsed.positionals[0];
@@ -307,13 +313,16 @@ async function main(): Promise<void> {
       language: text(parsed.values.language, config.asrLanguage),
     });
     try {
-      const transcript = await client.transcribe(resolve(audio));
+      // Stage 1 only: speech to text, persisted under data/transcripts/. The
+      // knowledge-base entry is a separate command, so re-summarising never
+      // pays for speech-to-text again.
+      const stored = await transcribeRecording(resolve(audio), client, {
+        force: flag(parsed.values.force),
+      });
       const payload = flag(parsed.values.json)
-        ? JSON.stringify(transcript, null, 2)
-        : transcript.text;
-      const out = text(parsed.values.out, "");
-      if (out) await Bun.write(resolve(out), `${payload}\n`);
-      else console.log(payload);
+        ? JSON.stringify(stored, null, 2)
+        : stored.transcript.text;
+      console.log(payload);
     } finally {
       await client.close();
     }

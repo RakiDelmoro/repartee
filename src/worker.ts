@@ -5,8 +5,10 @@ import { config } from "./config.ts";
 import { AsrUnavailableError } from "./asr.ts";
 import { InferenceUnavailableError } from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
+import * as transcripts from "./transcripts.ts";
 import { logger } from "./log.ts";
 import type { Entry, EntryRow, Transcript } from "./types.ts";
+import type { StoredTranscript } from "./transcripts.ts";
 
 const log = logger("worker");
 
@@ -18,8 +20,13 @@ const ERROR_SUFFIX = ".error";
 const FILENAME_RE_FIXED =
   /^(\d{8})-(\d{6})-([A-Za-z0-9]{1,32})\.(wav|flac|ogg|opus|mp3|m4a)$/;
 
+/** Stage 1: audio to text. */
 export interface Transcriber {
   transcribe(path: string): Promise<Transcript>;
+}
+
+/** Stage 2: text to summary. */
+export interface Summarizer {
   summarize(text: string): Promise<string>;
 }
 
@@ -79,50 +86,94 @@ function audioRef(path: string): string {
   return rel.startsWith("..") ? absolute : rel;
 }
 
-export async function processRecording(
+/**
+ * Stage 1: audio to text, persisted under `data/transcripts/`.
+ *
+ * Skips when a transcript already exists unless `force` is set, so the
+ * expensive stage never runs twice for the same recording.
+ */
+export async function transcribeRecording(
   path: string,
   transcriber: Transcriber,
-  root: string,
-  options: {
-    force?: boolean;
-    summaryEnabled?: boolean;
-  } = {},
-): Promise<EntryRow> {
+  options: { force?: boolean } = {},
+): Promise<StoredTranscript> {
   const force = options.force ?? false;
-  const summaryEnabled = options.summaryEnabled ?? config.summaryEnabled;
   const sessionId = basename(path).replace(/\.[^.]+$/, "");
-  const existing = knowledgeBase.find(root, sessionId);
+  const { device, startedAt: parsedStart } = parseFilename(basename(path));
+  const start = startedAt(path, parsedStart);
+
+  const existing = transcripts.find(sessionId);
   if (existing && !force) {
-    log.info(`${sessionId} already stored; skipping`);
-    const stored = knowledgeBase.get(root, sessionId);
-    if (!stored) throw new Error(`could not read stored entry ${sessionId}`);
-    return stored;
+    log.info(`${sessionId} already transcribed; skipping`);
+    return transcripts.read(existing);
   }
 
   const transcript = await transcriber.transcribe(path);
-  const text = transcript.text.trim();
-  if (!text) throw new Error(`empty transcript for ${basename(path)}`);
+  if (!transcript.text.trim()) {
+    throw new Error(`empty transcript for ${basename(path)}`);
+  }
+  const stored: StoredTranscript = {
+    schema: 1,
+    id: sessionId,
+    audio: audioRef(path),
+    audioBytes: statSync(path).size,
+    device,
+    startedAt: start,
+    transcript,
+  };
+  const written = transcripts.write(stored);
+  log.info(
+    `${basename(path)}: ${transcript.durationS.toFixed(1)} s audio, ` +
+      `${transcript.text.length} chars, ${transcript.words.length} words, wrote ${written}`,
+  );
+  return stored;
+}
+
+/**
+ * Stage 2: transcript to knowledge-base entry.
+ *
+ * Reads the stored transcript, so re-summarising or re-extracting keys never
+ * pays for speech-to-text again.
+ */
+export async function buildEntry(
+  stored: StoredTranscript,
+  summarizer: Summarizer,
+  root: string,
+  options: { force?: boolean; summaryEnabled?: boolean } = {},
+): Promise<EntryRow> {
+  const force = options.force ?? false;
+  const summaryEnabled = options.summaryEnabled ?? config.summaryEnabled;
+  const sessionId = stored.id;
+  const existing = knowledgeBase.find(root, sessionId);
+  if (existing && !force) {
+    log.info(`${sessionId} already stored; skipping`);
+    const row = knowledgeBase.get(root, sessionId);
+    if (!row) throw new Error(`could not read stored entry ${sessionId}`);
+    return row;
+  }
+
+  const text = stored.transcript.text.trim();
+  if (!text) throw new Error(`empty transcript for ${sessionId}`);
 
   const wordCount = text.split(/\s+/).filter(Boolean).length;
   let summary = "";
   // A stored conversation is either complete or quarantined. Dropping the
   // summary would leave a half-processed entry that looks finished.
   if (summaryEnabled && wordCount >= MIN_TRANSCRIPT_WORDS) {
-    summary = (await transcriber.summarize(text)).trim();
+    summary = (await summarizer.summarize(text)).trim();
   }
 
-  const { device, startedAt: parsedStart } = parseFilename(basename(path));
-  const start = startedAt(path, parsedStart);
+  const start = stored.startedAt;
   const entry: Entry = {
     id: sessionId,
-    device,
+    device: stored.device,
     startedAt: start,
-    endedAt: endedAt(start, transcript.durationS),
-    durationS: transcript.durationS,
-    language: transcript.language,
-    model: transcript.model,
-    audio: audioRef(path),
-    audioBytes: statSync(path).size,
+    endedAt: start ? endedAt(start, stored.transcript.durationS) : null,
+    durationS: stored.transcript.durationS,
+    language: stored.transcript.language,
+    model: stored.transcript.model,
+    audio: stored.audio,
+    audioBytes: stored.audioBytes,
     status:
       wordCount < MIN_TRANSCRIPT_WORDS
         ? "short"
@@ -138,18 +189,29 @@ export async function processRecording(
   };
 
   const written = knowledgeBase.write(root, entry, force);
+  log.info(`${sessionId}: ${entry.status}, wrote ${written}`);
+  const row = knowledgeBase.get(root, sessionId);
+  if (!row) throw new Error(`could not read stored entry ${sessionId}`);
+  return row;
+}
+
+/** Both stages, for callers that just want a recording turned into an entry. */
+export async function processRecording(
+  path: string,
+  transcriber: Transcriber & Summarizer,
+  root: string,
+  options: { force?: boolean; summaryEnabled?: boolean } = {},
+): Promise<EntryRow> {
+  const stored = await transcribeRecording(path, transcriber, {
+    force: options.force,
+  });
+  const row = await buildEntry(stored, transcriber, root, options);
   try {
     unlinkSync(errorPath(path));
   } catch {
     // No stale error marker.
   }
-  log.info(
-    `${basename(path)}: ${transcript.durationS.toFixed(1)} s audio, ` +
-      `${text.length} chars, ${entry.status}, wrote ${written}`,
-  );
-  const stored = knowledgeBase.get(root, sessionId);
-  if (!stored) throw new Error(`could not read stored entry ${sessionId}`);
-  return stored;
+  return row;
 }
 
 function recordingFiles(root: string): string[] {
@@ -175,7 +237,7 @@ function recordingFiles(root: string): string[] {
 
 export async function processReady(
   root: string,
-  transcriber: Transcriber,
+  transcriber: Transcriber & Summarizer,
   recordings: string,
   options: {
     requireDone?: boolean;
@@ -228,7 +290,7 @@ export async function runWorker(options: {
   root: string;
   recordings: string;
   pollSeconds: number;
-  transcriber: Transcriber;
+  transcriber: Transcriber & Summarizer;
   once?: boolean;
   ready?: () => Promise<boolean>;
   onStored?: (entry: EntryRow) => Promise<void> | void;

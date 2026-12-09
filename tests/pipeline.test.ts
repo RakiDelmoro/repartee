@@ -25,11 +25,15 @@ const roots: string[] = [];
 function tempRoot(): string {
   const root = mkdtempSync(join(tmpdir(), "repartee-pipeline-"));
   roots.push(root);
+  // The transcript store is process-global, so each test needs its own or a
+  // transcript written by one test makes the next one skip transcription.
+  process.env.REPARTEE_TRANSCRIPTS = join(root, "transcripts");
   return root;
 }
 
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  delete process.env.REPARTEE_TRANSCRIPTS;
 });
 
 class FakeTranscriber implements Transcriber {
