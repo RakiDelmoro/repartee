@@ -162,8 +162,12 @@ export function neuralMap(
     clusterKeys.set(cluster, counter);
   }
 
-  // Name each cluster by its most frequent keys, skipping terms that appear in
-  // most clusters: those describe the archive, not the cluster.
+  // Name each cluster by the keys its members share, skipping terms that appear
+  // in most clusters: those describe the archive, not the cluster.
+  //
+  // A cluster of one conversation shares nothing with anything, so its "shared
+  // keys" are just that one file's keys — including mis-transcribed ones. Those
+  // clusters get their date instead, which is always true and never noise.
   const documentFrequency = new Map<string, number>();
   for (const counter of clusterKeys.values()) {
     for (const key of counter.keys()) {
@@ -175,25 +179,39 @@ export function neuralMap(
   const clusters: TopicCluster[] = [...clusterKeys.entries()]
     .sort((left, right) => left[0] - right[0])
     .map(([id, counter]) => {
+      const count = pointCounts.get(id) ?? 0;
+      if (count < 2) {
+        // Several singletons often share a day, so the time is what tells them
+        // apart in the legend.
+        const member = entries.find((entry) => clusterOf.get(entry.id) === id);
+        const stamp = member?.endedAt ?? member?.startedAt;
+        return {
+          id,
+          count,
+          label: stamp ? stamp.slice(0, 16).replace("T", " ") : "unfiled",
+        };
+      }
       const terms = [...counter.entries()]
-        .filter(([, count]) => count >= 2 || (pointCounts.get(id) ?? 0) < 3)
+        .filter(([, occurrences]) => occurrences >= 2)
         .filter(([term]) => (documentFrequency.get(term) ?? 0) < clusterCount)
         .sort((left, right) => right[1] - left[1] || (left[0] < right[0] ? -1 : 1))
         .slice(0, CLUSTER_TERMS)
         .map(([term]) => term);
       return {
         id,
-        count: pointCounts.get(id) ?? 0,
+        count,
         label: terms.length ? terms.join(" / ") : "misc",
       };
     });
 
   const nodes: NeuralNode[] = entries.map((entry) => ({
     id: entry.id,
-    label: entry.startedAt
-      ? entry.startedAt.slice(0, 16).replace("T", " ")
-      : entry.id,
+    // A conversation graph is about when things were said, so a node is named
+    // by the moment the recording stopped. The topic lives in its cluster
+    // colour and in the tooltip, not in the label.
+    label: entry.endedAt ?? entry.startedAt ?? entry.id,
     started_at: entry.startedAt,
+    ended_at: entry.endedAt,
     duration_s: entry.durationS,
     // The vector path counted indexed chunks; without an index the number that
     // means something is how many keys the conversation carries.

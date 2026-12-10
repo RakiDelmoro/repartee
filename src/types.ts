@@ -81,6 +81,8 @@ export interface NeuralNode {
   id: string;
   label: string;
   started_at: string | null;
+  /** When the recording stopped; the node is named after this. */
+  ended_at: string | null;
   duration_s: number | null;
   segments: number;
   summary: string;
