@@ -159,45 +159,6 @@ body {
   cursor: grabbing;
 }
 
-.neural-legend {
-  position: absolute;
-  top: 14px;
-  left: 18px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  max-width: min(560px, 46vw);
-  pointer-events: none;
-}
-
-.legend-chip {
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 1px solid var(--line);
-  background: rgba(10, 15, 24, 0.82);
-  border-radius: 999px;
-  padding: 4px 10px;
-  font-family: ui-monospace, monospace;
-  font-size: 10px;
-  color: var(--muted);
-  cursor: pointer;
-  transition: border-color 150ms ease, color 150ms ease;
-}
-
-.legend-chip:hover {
-  border-color: rgba(85, 231, 255, 0.55);
-  color: var(--text);
-}
-
-.legend-chip i {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
 .neural-tip {
   position: absolute;
   max-width: 320px;
@@ -395,10 +356,6 @@ body {
 
   .brand-sub {
     display: none;
-  }
-
-  .neural-legend {
-    max-width: 70vw;
   }
 
   #graph-hint {

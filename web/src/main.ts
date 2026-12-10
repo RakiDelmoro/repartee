@@ -91,7 +91,6 @@ const ctx = canvas.getContext("2d")!;
 const status = $<HTMLDivElement>("#status");
 const statusText = $<HTMLSpanElement>("#status-text");
 const graphCount = $<HTMLSpanElement>("#graph-count");
-const legend = $<HTMLDivElement>("#neural-legend");
 const tip = $<HTMLDivElement>("#neural-tip");
 const drawer = $<HTMLElement>("#drawer");
 const drawerBody = $<HTMLDivElement>("#drawer-body");
@@ -124,6 +123,20 @@ let clickTimer: ClickTimer | undefined;
 
 function clusterColor(clusterId: number): string {
   return CLUSTER_COLORS[clusterId % CLUSTER_COLORS.length]!;
+}
+
+/**
+ * What a node says under itself: when the recording stopped.
+ *
+ * The cluster label is a topic guess built from whatever keys happened to be
+ * frequent, so it reads as noise ("alugar na kato / bamboo pot") on a graph of
+ * conversations. Time is what a reader can actually navigate by.
+ */
+function nodeLabel(node: GraphNode): string {
+  const stamp = node.ended_at ?? node.started_at;
+  if (!stamp) return node.id;
+  // "2026-12-08 06:31" — enough to place it, short enough to fit under a node.
+  return stamp.slice(0, 16).replace("T", " ");
 }
 
 function fmtDate(value: string | null): string {
@@ -288,7 +301,7 @@ function draw() {
   ctx.textBaseline = "top";
   for (const node of labelled) {
     ctx.fillStyle = "rgba(232, 244, 255, 0.86)";
-    ctx.fillText(node.clusterLabel, node.sx, node.sy + node.sr + 5);
+    ctx.fillText(nodeLabel(node), node.sx, node.sy + node.sr + 5);
   }
 
   if (hovered && hovered.visible) {
@@ -305,48 +318,6 @@ function frame() {
   requestAnimationFrame(frame);
 }
 
-function renderLegend() {
-  legend.innerHTML = "";
-  const ordered = [...data.clusters].sort((a, b) => b.count - a.count);
-  for (const cluster of ordered) {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = "legend-chip";
-    const swatch = document.createElement("i");
-    swatch.style.background = clusterColor(cluster.id);
-    const text = document.createElement("span");
-    text.textContent = `${cluster.label} · ${cluster.count}`;
-    chip.append(swatch, text);
-    chip.addEventListener("click", () => focusCluster(cluster.id));
-    legend.appendChild(chip);
-  }
-}
-
-function focusCluster(clusterId: number) {
-  const members = nodes.filter((node) => node.cluster === clusterId);
-  if (!members.length) return;
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const node of members) {
-    minX = Math.min(minX, node.wx);
-    maxX = Math.max(maxX, node.wx);
-    minY = Math.min(minY, node.wy);
-    maxY = Math.max(maxY, node.wy);
-  }
-  const spanX = Math.max(80, maxX - minX);
-  const spanY = Math.max(80, maxY - minY);
-  const margin = 90;
-  scale = Math.max(
-    MIN_SCALE,
-    Math.min((width - margin * 2) / spanX, (height - margin * 2) / spanY, MAX_SCALE),
-  );
-  offsetX = width / 2 - ((minX + maxX) / 2) * scale;
-  offsetY = height / 2 - ((minY + maxY) / 2) * scale;
-}
-
-/** Nearest node under the cursor, so small nodes stay clickable. */
 function nodeAt(px: number, py: number): GraphNode | null {
   let best: GraphNode | null = null;
   let bestDistance = Infinity;
@@ -390,12 +361,15 @@ function showTip(node: GraphNode, x: number, y: number) {
   tip.innerHTML = "";
   const title = document.createElement("div");
   title.className = "neural-tip-title";
-  title.textContent = fmtDate(node.started_at);
+  const from = fmtDate(node.started_at);
+  const to = node.ended_at ? fmtDate(node.ended_at).slice(11) : null;
+  title.textContent = to && to !== from.slice(11) ? `${from} → ${to}` : from;
   const meta = document.createElement("div");
   meta.className = "neural-tip-meta";
-  const parts = [node.clusterLabel];
+  const parts = [];
   if (node.duration_s) parts.push(`${Math.round(node.duration_s)} s`);
   parts.push(`${node.segments} keys`);
+  parts.push(`topic: ${node.clusterLabel}`);
   meta.textContent = parts.join(" · ");
   tip.append(title, meta);
   if (node.summary) {
@@ -536,7 +510,6 @@ async function load() {
     return;
   }
   build();
-  renderLegend();
   fit();
   graphCount.textContent = `${data.nodes.length} conversations · ${data.links.length} links · ${data.clusters.length} topics`;
 }
